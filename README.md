@@ -3,20 +3,20 @@
   <h1>EasyProxy</h1>
   <p>为桌面 AI 应用和 Steam 网页生成独立的代理启动入口。</p>
   <p>
-    <a href="https://github.com/wh054/ProxyKing/releases">下载安装包</a> ·
+    <a href="https://github.com/wh054/EasyAgentProxy/releases">下载安装包</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#steam-网页代理">Steam 网页代理</a> ·
-    <a href="https://github.com/wh054/ProxyKing/issues">反馈问题</a>
+    <a href="https://github.com/wh054/EasyAgentProxy/issues">反馈问题</a>
   </p>
 </div>
 
-[![Windows regression tests](https://github.com/wh054/ProxyKing/actions/workflows/windows-tests.yml/badge.svg)](https://github.com/wh054/ProxyKing/actions/workflows/windows-tests.yml)
+[![Windows regression tests](https://github.com/wh054/EasyAgentProxy/actions/workflows/windows-tests.yml/badge.svg)](https://github.com/wh054/EasyAgentProxy/actions/workflows/windows-tests.yml)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-blue)
 ![.NET](https://img.shields.io/badge/.NET-10-512BD4)
 
 EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Antigravity 和 Steam 统一生成 `*-Proxy` 快捷方式。填写代理地址、勾选应用，即可从桌面或开始菜单使用新入口启动。
 
-本仓库名为 **ProxyKing**，应用及可执行文件名称为 **EasyProxy / EasyProxy.exe**。使用前需要准备可用的上游代理服务。
+本仓库名为 **EasyAgentProxy**，应用及可执行文件名称为 **EasyProxy / EasyProxy.exe**。使用前需要准备可用的上游代理服务。
 
 ## 功能概览
 
@@ -46,7 +46,7 @@ EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Antigravity �
 
 ## 快速开始
 
-1. 从 [GitHub Releases](https://github.com/wh054/ProxyKing/releases) 下载发布资产；使用安装器安装，或在单文件发布目录中运行 `EasyProxy.exe`。
+1. 从 [GitHub Releases](https://github.com/wh054/EasyAgentProxy/releases) 下载发布资产；使用安装器安装，或在单文件发布目录中运行 `EasyProxy.exe`。
 2. 打开 EasyProxy，填写代理地址，例如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`。
 3. 点击“检查代理”，确认代理服务可用。
 4. 勾选目标应用，点击“一键生成代理启动脚本”。Steam 也在同一列表中。
@@ -210,7 +210,7 @@ Steam 数据与日志位于 `%LOCALAPPDATA%\EasyProxy\SteamProxy`。更新或卸
 | 严格证书撤销检查失败 | 当前本地 CA 未提供 CRL；Windows curl 可能报告 `CRYPT_E_NO_REVOCATION_CHECK`，不同客户端需分别验证 |
 | CLI 右键菜单不出现 | 确认 CLI 已加入 `PATH`，在 GUI 中卸载后重新安装菜单 |
 
-提交 [Issue](https://github.com/wh054/ProxyKing/issues) 时，请提供 EasyProxy 版本、目标应用版本、安装方式、复现步骤和脱敏日志，移除代理凭据、Cookie、令牌、证书私钥及个人配置。
+提交 [Issue](https://github.com/wh054/EasyAgentProxy/issues) 时，请提供 EasyProxy 版本、目标应用版本、安装方式、复现步骤和脱敏日志，移除代理凭据、Cookie、令牌、证书私钥及个人配置。
 
 ## 从源码构建
 
