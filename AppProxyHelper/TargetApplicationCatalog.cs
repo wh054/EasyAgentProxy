@@ -107,23 +107,6 @@ internal static class TargetApplicationCatalog
         // The ChatGPT desktop app still uses the OpenAI.Codex package identity.
         // Prefer ChatGPT.exe, but keep Codex.exe candidates as a compatibility fallback for
         // installs that haven't updated yet.
-        foreach (var fileName in new[] { "ChatGPT.exe", "Codex.exe" })
-        {
-            foreach (var executable in FindExecutablesOnPath(fileName))
-            {
-                var directory = Path.GetDirectoryName(executable);
-                var appDirectory = directory is null ? null : Path.GetDirectoryName(directory);
-                if (directory is not null
-                    && !string.IsNullOrWhiteSpace(appDirectory)
-                    && directory.EndsWith(@"\resources", StringComparison.OrdinalIgnoreCase))
-                {
-                    yield return Path.Combine(appDirectory, fileName);
-                }
-
-                yield return executable;
-            }
-        }
-
         var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         if (!string.IsNullOrWhiteSpace(programFiles))
         {
@@ -151,6 +134,37 @@ internal static class TargetApplicationCatalog
             yield return Path.Combine(localAppData, "Programs", "Codex", "Codex.exe");
             yield return Path.Combine(localAppData, "Programs", "codex", "Codex.exe");
         }
+
+        foreach (var fileName in new[] { "ChatGPT.exe", "Codex.exe" })
+        {
+            foreach (var executable in FindExecutablesOnPath(fileName))
+            {
+                var desktopExecutable = GetDesktopExecutableCandidate(executable);
+                if (desktopExecutable is not null)
+                {
+                    yield return desktopExecutable;
+                }
+            }
+        }
+    }
+
+    internal static string? GetDesktopExecutableCandidate(string executable)
+    {
+        var directory = Path.GetDirectoryName(executable);
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return null;
+        }
+
+        // Electron desktop apps have resources beside the main executable. PATH can
+        // instead contain standalone Codex/Claude CLI binaries with the same name.
+        var appDirectory = Path.GetFileName(directory).Equals("resources", StringComparison.OrdinalIgnoreCase)
+            ? Path.GetDirectoryName(directory)
+            : directory;
+        return !string.IsNullOrWhiteSpace(appDirectory)
+            && Directory.Exists(Path.Combine(appDirectory, "resources"))
+            ? Path.Combine(appDirectory, Path.GetFileName(executable))
+            : null;
     }
 
     private static IEnumerable<string> FindExecutablesOnPath(string fileName)
@@ -208,20 +222,6 @@ internal static class TargetApplicationCatalog
 
     private static IEnumerable<string> GetClaudeCandidates()
     {
-        foreach (var executable in FindExecutablesOnPath("claude.exe"))
-        {
-            var directory = Path.GetDirectoryName(executable);
-            var appDirectory = directory is null ? null : Path.GetDirectoryName(directory);
-            if (directory is not null
-                && !string.IsNullOrWhiteSpace(appDirectory)
-                && directory.EndsWith(@"\resources", StringComparison.OrdinalIgnoreCase))
-            {
-                yield return Path.Combine(appDirectory, "claude.exe");
-            }
-
-            yield return executable;
-        }
-
         var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         if (!string.IsNullOrWhiteSpace(programFiles))
         {
@@ -245,6 +245,15 @@ internal static class TargetApplicationCatalog
         {
             yield return Path.Combine(localAppData, "Programs", "Claude", "claude.exe");
             yield return Path.Combine(localAppData, "Programs", "claude", "claude.exe");
+        }
+
+        foreach (var executable in FindExecutablesOnPath("claude.exe"))
+        {
+            var desktopExecutable = GetDesktopExecutableCandidate(executable);
+            if (desktopExecutable is not null)
+            {
+                yield return desktopExecutable;
+            }
         }
     }
 
@@ -413,6 +422,20 @@ internal static class TargetApplicationCatalog
         }
     }
 
+    internal static IEnumerable<string> OrderAppxPackageRoots(
+        string packageName,
+        IEnumerable<(string KeyName, string? Root)> packages)
+    {
+        return packages
+            .Select(package => (
+                package.Root,
+                Version: TryGetAppxPackageVersion(package.KeyName, packageName)))
+            .Where(package => package.Version is not null && !string.IsNullOrWhiteSpace(package.Root))
+            .OrderByDescending(package => package.Version)
+            .Select(package => package.Root!)
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+    }
+
     private static IEnumerable<string> GetAppxPackageInstallLocations(string packageName)
     {
         if (!OperatingSystem.IsWindows())
@@ -420,57 +443,56 @@ internal static class TargetApplicationCatalog
             yield break;
         }
 
-        string output;
+        const string packagesKeyPath = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+        RegistryKey? packagesKey;
         try
         {
-            using var process = new System.Diagnostics.Process();
-            process.StartInfo = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = "-NoProfile -ExecutionPolicy Bypass -Command "
-                    + "\"Get-AppxPackage -Name '"
-                    + packageName.Replace("'", "''", StringComparison.Ordinal)
-                    + "' | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            if (!process.Start())
-            {
-                yield break;
-            }
-
-            if (!process.WaitForExit(3000))
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch
-                {
-                    // Best effort only; discovery will continue with the WindowsApps fallback.
-                }
-
-                yield break;
-            }
-
-            output = process.StandardOutput.ReadToEnd();
+            packagesKey = Registry.CurrentUser.OpenSubKey(packagesKeyPath);
         }
         catch
         {
             yield break;
         }
 
-        foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        using (packagesKey)
         {
-            var location = line.Trim();
-            if (!string.IsNullOrWhiteSpace(location))
+            if (packagesKey is null)
             {
-                yield return location;
+                yield break;
+            }
+
+            var found = new List<(string KeyName, string? Root)>();
+            foreach (var keyName in packagesKey.GetSubKeyNames())
+            {
+                if (!keyName.StartsWith(packageName + "_", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                using var packageKey = packagesKey.OpenSubKey(keyName);
+                var root = packageKey?.GetValue("PackageRootFolder") as string;
+                found.Add((keyName, root));
+            }
+
+            foreach (var root in OrderAppxPackageRoots(packageName, found))
+            {
+                yield return root;
             }
         }
+    }
+
+    private static Version? TryGetAppxPackageVersion(string keyName, string packageName)
+    {
+        var pattern = "^"
+            + System.Text.RegularExpressions.Regex.Escape(packageName)
+            + "_(?<version>[0-9]+(?:\\.[0-9]+){1,3})_";
+        var match = System.Text.RegularExpressions.Regex.Match(
+            keyName,
+            pattern,
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return match.Success && Version.TryParse(match.Groups["version"].Value, out var version)
+            ? version
+            : null;
     }
 
     private static IEnumerable<string> EnumerateWindowsAppPackageDirectories(

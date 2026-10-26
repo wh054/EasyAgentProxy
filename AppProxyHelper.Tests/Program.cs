@@ -26,7 +26,10 @@ internal static class Program
             ("antigravity relay launcher starts the dedicated runtime", AntigravityRelayLauncherStartsDedicatedRuntime),
             ("antigravity relay process identification requires its entry script", AntigravityRelayProcessIdentificationRequiresEntryScript),
             ("context menu commands pass explorer directory tokens", ContextMenuCommandsPassExplorerDirectoryTokens),
-            ("packaged app launch helper prioritizes package activation", PackagedAppLaunchHelperPrioritizesPackageActivation)
+            ("packaged app launch helper starts the executable before package activation", PackagedAppLaunchHelperStartsExecutableBeforeActivation),
+            ("ChatGPT launcher resolves the current package without Get-AppxPackage", ChatGptLauncherResolvesCurrentPackageWithoutAppxCmdlet),
+            ("AppX package roots prefer the newest registry package", AppxPackageRootsPreferNewestRegistryPackage),
+            ("desktop discovery rejects standalone CLI executables", DesktopDiscoveryRejectsStandaloneCliExecutables)
         };
 
         var failures = 0;
@@ -416,18 +419,77 @@ internal static class Program
         AssertContains(commandForBackground, "cmd.exe /d /c");
     }
 
-    private static void PackagedAppLaunchHelperPrioritizesPackageActivation()
+    private static void PackagedAppLaunchHelperStartsExecutableBeforeActivation()
     {
         var script = ProxyLauncherScriptGenerator.BuildPackagedAppLaunchHelperScript();
         AssertContains(script, "if ($package)");
         AssertContains(script, "[EasyProxy.PackagedAppLauncher]::Launch");
-        AssertContains(script, "Write-Error \"Failed to launch $($ExecutablePath): $_\"");
-        var packageIndex = script.IndexOf("if ($package)", StringComparison.Ordinal);
-        var fallbackStartProcessIndex = script.IndexOf("Start-Process -FilePath $ExecutablePath", StringComparison.Ordinal);
-        if (packageIndex >= fallbackStartProcessIndex)
+        AssertContains(script, "Write-Error \"Failed to launch $($ExecutablePath): $directError\"");
+        AssertContains(script, "IconLocation");
+        AssertDoesNotContain(script, "Get-AppxPackage");
+        var startProcessIndex = script.IndexOf("Start-Process -FilePath $ExecutablePath", StringComparison.Ordinal);
+        var activationIndex = script.IndexOf("[EasyProxy.PackagedAppLauncher]::Launch", StringComparison.Ordinal);
+        if (startProcessIndex < 0 || activationIndex < 0 || startProcessIndex >= activationIndex)
         {
-            throw new InvalidOperationException("Packaged app helper must attempt package activation before fallback Start-Process.");
+            throw new InvalidOperationException("Packaged app helper must try Start-Process before package activation.");
         }
+    }
+
+    private static void ChatGptLauncherResolvesCurrentPackageWithoutAppxCmdlet()
+    {
+        var profile = ProxyEnvironmentProfile.Create("socks5://127.0.0.1:7890");
+        var script = ProxyLauncherScriptGenerator.BuildScript(
+            @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1016.6573.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            profile,
+            antigravityRelayScriptPath: null,
+            includeAntigravityLanguageServerShim: false,
+            resolveChatGptAtLaunch: true,
+            resolveClaudeAtLaunch: false);
+
+        AssertContains(script, "PackageRootFolder");
+        AssertContains(script, "OpenAI.Codex_");
+        AssertContains(script, "app\\ChatGPT.exe");
+        AssertDoesNotContain(script, "Get-AppxPackage");
+    }
+
+    private static void AppxPackageRootsPreferNewestRegistryPackage()
+    {
+        var roots = TargetApplicationCatalog.OrderAppxPackageRoots(
+            "OpenAI.Codex",
+            new (string KeyName, string? Root)[]
+            {
+                ("OpenAI.Codex_26.1016.6573.0_x64__2p2nqsd0c76g0", @"C:\old"),
+                ("Claude_1.0.0.0_x64__pzs8sxrjxfjjc", @"C:\claude"),
+                ("OpenAI.Codex_26.1016.8120.0_x64__2p2nqsd0c76g0", @"C:\new"),
+                ("OpenAI.Codex_26.1016.9000.0_x64__2p2nqsd0c76g0", " ")
+            }).ToArray();
+
+        AssertEqual(2, roots.Length, "package count");
+        AssertEqual(@"C:\new", roots[0], "newest package");
+        AssertEqual(@"C:\old", roots[1], "previous package");
+    }
+
+    private static void DesktopDiscoveryRejectsStandaloneCliExecutables()
+    {
+        WithTempDirectory(directory =>
+        {
+            foreach (var name in new[] { "Codex.exe", "claude.exe" })
+            {
+                var cli = Path.Combine(directory, name);
+                File.WriteAllText(cli, "");
+                if (TargetApplicationCatalog.GetDesktopExecutableCandidate(cli) is not null)
+                {
+                    throw new InvalidOperationException("Standalone CLI must not be detected as a desktop app.");
+                }
+            }
+
+            Directory.CreateDirectory(Path.Combine(directory, "resources"));
+            var desktop = Path.Combine(directory, "ChatGPT.exe");
+            File.WriteAllText(desktop, "");
+            AssertEqual(desktop, TargetApplicationCatalog.GetDesktopExecutableCandidate(desktop)!, "desktop candidate");
+            AssertEqual(desktop, TargetApplicationCatalog.GetDesktopExecutableCandidate(
+                Path.Combine(directory, "resources", "ChatGPT.exe"))!, "bundled CLI resolves desktop");
+        });
     }
 
     private static void WithTempDirectory(Action<string> body)

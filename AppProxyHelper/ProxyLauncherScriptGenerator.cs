@@ -387,7 +387,7 @@ internal static class ProxyLauncherScriptGenerator
         // WindowsApps, so store-packaged targets go through the PowerShell helper
         // that retries via package activation when the direct launch is denied.
         var launchLine = resolveChatGptAtLaunch || resolveClaudeAtLaunch
-            ? $"powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0{PackagedAppLaunchHelperFileName}\" \"{targetExecutable}\" {joinedArguments}"
+            ? $"powershell -NoProfile -STA -ExecutionPolicy Bypass -File \"%~dp0{PackagedAppLaunchHelperFileName}\" \"{targetExecutable}\" {joinedArguments}"
             : $"start \"\" \"{targetExecutable}\" {joinedArguments}";
 
         return $"""
@@ -421,25 +421,85 @@ internal static class ProxyLauncherScriptGenerator
 
             $argumentList = @($Arguments | Where-Object { $_ })
 
-            $package = $null
-            $nameMatch = [regex]::Match($ExecutablePath, '\\WindowsApps\\(?<name>[^_\\]+)_')
-            if ($nameMatch.Success) {
-                $package = Get-AppxPackage -Name $nameMatch.Groups['name'].Value -ErrorAction SilentlyContinue |
-                    Sort-Object Version -Descending | Select-Object -First 1
+            function Get-PackageLaunchIdentity([string]$Path) {
+                # Package identity comes from the WindowsApps directory name. The AppX PowerShell cmdlet
+                # can hang after a Store update and would leave this hidden launcher running with no window.
+                $match = [regex]::Match($Path, '\\WindowsApps\\(?<name>.+?)_(?<version>[0-9]+(?:\.[0-9]+){1,3})_[^_]+__(?<publisher>[^\\]+)')
+                if (-not $match.Success) { return $null }
+
+                $root = Split-Path -Parent $Path
+                while ($root -and -not (Test-Path -LiteralPath (Join-Path $root 'AppxManifest.xml'))) {
+                    $parent = Split-Path -Parent $root
+                    if (-not $parent -or $parent -eq $root) { $root = $null; break }
+                    $root = $parent
+                }
+
+                $appId = 'App'
+                if ($root) {
+                    $text = Get-Content -LiteralPath (Join-Path $root 'AppxManifest.xml') -Raw -ErrorAction SilentlyContinue
+                    if ($text) {
+                        $exeName = [System.IO.Path]::GetFileName($Path)
+                        $apps = [regex]::Matches($text, '<Application\s+Id="(?<id>[^"]+)"\s+Executable="(?<exe>[^"]+)"')
+                        $chosen = $null
+                        foreach ($app in $apps) {
+                            $exe = $app.Groups['exe'].Value.Replace('/', '\')
+                            if ($exe.EndsWith('\' + $exeName, [System.StringComparison]::OrdinalIgnoreCase) -or $exe.Equals($exeName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $chosen = $app
+                                break
+                            }
+                        }
+                        if (-not $chosen -and $apps.Count -gt 0) { $chosen = $apps[0] }
+                        if ($chosen) { $appId = $chosen.Groups['id'].Value }
+                    }
+                }
+
+                [pscustomobject]@{
+                    FamilyName = "$($match.Groups['name'].Value)_$($match.Groups['publisher'].Value)"
+                    AppId = $appId
+                }
             }
-            if (-not $package) {
-                $package = Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object {
-                    $_.InstallLocation -and $ExecutablePath.StartsWith($_.InstallLocation, [System.StringComparison]::OrdinalIgnoreCase)
-                } | Select-Object -First 1
+
+            function Update-ProxyShortcutIcon([string]$Path) {
+                $shell = New-Object -ComObject WScript.Shell
+                $desired = "$Path,0"
+                $fileName = [System.IO.Path]::GetFileName($Path)
+                $names = @(([System.IO.Path]::GetFileNameWithoutExtension($Path) + '-Proxy.lnk'))
+                if ($fileName -match '^(ChatGPT|Codex)\.exe$') { $names = @('ChatGPT-Proxy.lnk') }
+                elseif ($fileName -match '^claude\.exe$') { $names = @('Claude-Proxy.lnk') }
+                foreach ($directory in @(
+                    [Environment]::GetFolderPath('Desktop'),
+                    [Environment]::GetFolderPath('Programs')
+                )) {
+                    if (-not $directory) { continue }
+                    foreach ($name in $names) {
+                        $shortcutPath = Join-Path $directory $name
+                        if (-not (Test-Path -LiteralPath $shortcutPath)) { continue }
+                        $shortcut = $shell.CreateShortcut($shortcutPath)
+                        if ($shortcut.IconLocation -ine $desired) {
+                            $shortcut.IconLocation = $desired
+                            $shortcut.Save()
+                        }
+                    }
+                }
+            }
+
+            $package = Get-PackageLaunchIdentity $ExecutablePath
+            Update-ProxyShortcutIcon $ExecutablePath
+
+            # Direct launch has to come first. Package activation can block forever after a
+            # Store update, and this script is started from a hidden window.
+            try {
+                if ($argumentList.Count -gt 0) {
+                    Start-Process -FilePath $ExecutablePath -ArgumentList $argumentList -ErrorAction Stop | Out-Null
+                } else {
+                    Start-Process -FilePath $ExecutablePath -ErrorAction Stop | Out-Null
+                }
+                exit 0
+            } catch {
+                $directError = $_
             }
 
             if ($package) {
-                $appId = 'App'
-                try {
-                    $manifestApp = (Get-AppxPackageManifest -Package $package.PackageFullName).Package.Applications.Application | Select-Object -First 1
-                    if ($manifestApp -and $manifestApp.Id) { $appId = $manifestApp.Id }
-                } catch {}
-
                 Add-Type -TypeDefinition @'
             using System;
             using System.Runtime.InteropServices;
@@ -462,38 +522,30 @@ internal static class ProxyLauncherScriptGenerator
             '@
 
                 try {
-                    $appUserModelId = "$($package.PackageFamilyName)!$appId"
+                    $appUserModelId = "$($package.FamilyName)!$($package.AppId)"
                     [EasyProxy.PackagedAppLauncher]::Launch($appUserModelId, ($argumentList -join ' ')) | Out-Null
                     exit 0
                 } catch {
-                    # Fall back to direct launch if package activation fails
+                    # Keep the direct-launch error when package activation also fails.
                 }
             }
 
+            Write-Error "Failed to launch $($ExecutablePath): $directError"
             try {
-                if ($argumentList.Count -gt 0) {
-                    Start-Process -FilePath $ExecutablePath -ArgumentList $argumentList -ErrorAction Stop | Out-Null
-                } else {
-                    Start-Process -FilePath $ExecutablePath -ErrorAction Stop | Out-Null
-                }
-                exit 0
-            } catch {
-                Write-Error "Failed to launch $($ExecutablePath): $_"
-                exit 1
-            }
+                $popup = New-Object -ComObject WScript.Shell
+                $popup.Popup("Failed to launch ${ExecutablePath}: $directError", 0, 'EasyProxy', 48) | Out-Null
+            } catch {}
+            exit 1
             """;
     }
 
     private static string BuildClaudeAppxResolutionLines(string fallbackExecutablePath)
     {
-        var escapedFallback = EscapeSetValue(fallbackExecutablePath);
-        return "set \"EASYPROXY_TARGET_EXE=" + escapedFallback + "\"" + Environment.NewLine
-            + "for /f \"usebackq delims=\" %%I in (`powershell -NoProfile -ExecutionPolicy Bypass -Command \"$pkg = Get-AppxPackage -Name 'Claude' | Sort-Object Version -Descending | Select-Object -First 1; if ($pkg) { Join-Path $pkg.InstallLocation 'app\\claude.exe' }\"`) do set \"EASYPROXY_TARGET_EXE=%%I\"" + Environment.NewLine
-            + "if not exist \"%EASYPROXY_TARGET_EXE%\" (" + Environment.NewLine
-            + "  echo claude.exe was not found: %EASYPROXY_TARGET_EXE%" + Environment.NewLine
-            + "  pause" + Environment.NewLine
-            + "  exit /b 1" + Environment.NewLine
-            + ")" + Environment.NewLine;
+        return BuildAppxResolutionLines(
+            fallbackExecutablePath,
+            "Claude",
+            new[] { @"app\claude.exe" },
+            "claude.exe");
     }
 
     private static string BuildClaudeVmServiceStartLine()
@@ -509,17 +561,42 @@ internal static class ProxyLauncherScriptGenerator
 
     private static string BuildChatGptAppxResolutionLines(string fallbackExecutablePath)
     {
+        return BuildAppxResolutionLines(
+            fallbackExecutablePath,
+            "OpenAI.Codex",
+            new[] { @"app\ChatGPT.exe", @"app\Codex.exe" },
+            "ChatGPT.exe");
+    }
+
+    private static string BuildAppxResolutionLines(
+        string fallbackExecutablePath,
+        string packageName,
+        IReadOnlyList<string> relativeExecutables,
+        string missingLabel)
+    {
         var escapedFallback = EscapeSetValue(fallbackExecutablePath);
+        var escapedPackageName = packageName.Replace("'", "''", StringComparison.Ordinal);
+        var relativeList = string.Join(
+            ",",
+            relativeExecutables.Select(path => "'" + path.Replace("'", "''", StringComparison.Ordinal) + "'"));
         return "set \"EASYPROXY_TARGET_EXE=" + escapedFallback + "\"" + Environment.NewLine
             + "for /f \"usebackq delims=\" %%I in (`powershell -NoProfile -ExecutionPolicy Bypass -Command \""
-            + "$pkg = Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1; "
-            + "if ($pkg) { "
-            + "$chatgpt = Join-Path $pkg.InstallLocation 'app\\ChatGPT.exe'; "
-            + "$legacyExecutable = Join-Path $pkg.InstallLocation 'app\\Codex.exe'; "
-            + "if (Test-Path $chatgpt) { $chatgpt } elseif (Test-Path $legacyExecutable) { $legacyExecutable } "
-            + "}\"`) do set \"EASYPROXY_TARGET_EXE=%%I\"" + Environment.NewLine
+            + "$base='HKCU:\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages'; "
+            + "$prefix='" + escapedPackageName + "_'; "
+            + "$pattern='^'+[regex]::Escape($prefix)+'(?<v>[0-9]+(?:\\.[0-9]+){1,3})_'; "
+            + "$best=$null; "
+            + "Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "
+            + "$match=[regex]::Match($_.PSChildName,$pattern); "
+            + "if(-not $match.Success){ return }; "
+            + "$ver=[version]$match.Groups['v'].Value; "
+            + "$root=(Get-ItemProperty -LiteralPath $_.PSPath -Name PackageRootFolder -ErrorAction SilentlyContinue).PackageRootFolder; "
+            + "if($root -and (($null -eq $best) -or ($ver -gt $best.Version))){ $best=[pscustomobject]@{ Version=$ver; Root=$root } } "
+            + "}; "
+            + "if($best){ foreach($relative in @(" + relativeList + ")){ $candidate=Join-Path $best.Root $relative; if(Test-Path -LiteralPath $candidate){ $candidate; break } } }"
+            + "\"`) do set \"EASYPROXY_TARGET_EXE=%%I\"" + Environment.NewLine
             + "if not exist \"%EASYPROXY_TARGET_EXE%\" (" + Environment.NewLine
-            + "  echo ChatGPT.exe was not found: %EASYPROXY_TARGET_EXE%" + Environment.NewLine
+            + "  echo " + missingLabel + " was not found: %EASYPROXY_TARGET_EXE%" + Environment.NewLine
+            + "  powershell -NoProfile -ExecutionPolicy Bypass -Command \"(New-Object -ComObject WScript.Shell).Popup('" + missingLabel + " was not found.',0,'EasyProxy',48) | Out-Null\"" + Environment.NewLine
             + "  pause" + Environment.NewLine
             + "  exit /b 1" + Environment.NewLine
             + ")" + Environment.NewLine;

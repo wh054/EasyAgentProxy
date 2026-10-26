@@ -33,7 +33,7 @@ ChatGPT 的 Microsoft Store 包仍使用技术包名 `OpenAI.Codex`，目录会�
 C:\Program Files\WindowsApps\OpenAI.Codex_26.519.2736.0_x64__2p2nqsd0c76g0
 ```
 
-因此自动发现不能硬编码完整版本路径。当前策略是优先通过 `Get-AppxPackage -Name OpenAI.Codex` 读取 `InstallLocation`，因为普通权限下直接枚举 `C:\Program Files\WindowsApps` 可能失败。若 AppX 查询不可用，再回退到枚举：
+因此自动发现不能硬编码完整版本路径。当前策略是从当前用户的 AppX 注册表包项读取 `PackageRootFolder`，按目录名里的版本号倒序选择最新包。不使用 `Get-AppxPackage`：Store 更新后这个 cmdlet 可能一直不返回，隐藏的启动脚本会停在查询上，快捷方式图标也会继续指向已经被删掉的旧版本目录。普通权限下直接枚举 `C:\Program Files\WindowsApps` 也可能失败。若注册表查询不可用，再回退到枚举：
 
 ```text
 C:\Program Files\WindowsApps\OpenAI.Codex_*__2p2nqsd0c76g0
@@ -169,8 +169,9 @@ Transparent 相关实现暂时留在仓库中作为历史实现，但不再由�
 
 - 生成代理图标时必须保留原图标，只新增 `应用名-Proxy.lnk`。
 - 生成脚本默认进入应用目录的 `EasyProxy` 子目录。
-- ChatGPT 的 WindowsApps 安装目录包含滚动版本号；不要新增硬编码版本路径，优先维护 `TargetApplicationCatalog` 中的 AppX 查询、包名前缀、publisher id 和版本排序逻辑。
+- ChatGPT 的 WindowsApps 安装目录包含滚动版本号；不要新增硬编码版本路径，也不要在启动脚本里调用 `Get-AppxPackage`。优先维护 `TargetApplicationCatalog` 中的注册表 `PackageRootFolder` 查询、包名前缀、publisher id 和版本排序逻辑。
 - Antigravity 主应用使用 shim；Antigravity IDE 使用 patched language server 副本，不要混用。
+- ChatGPT、Claude 优先识别注册表和标准目录中的桌面安装；PATH 回退须检查 Electron resources 目录，防止将同名 Codex/Claude CLI 误识别为桌面应用。
 - Antigravity 系列共用 `127.0.0.1:18990` relay；健康 relay 可复用，只有不健康或旧脚本才重启。
 - 应用更新后代理失效时，优先重新生成对应 `*-Proxy` 入口。
 - 如果新增应用支持，优先判断它只需要 Environment/settings，还是需要类似 Antigravity 的协议 relay 或进程 shim。
