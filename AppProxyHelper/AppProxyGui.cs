@@ -39,8 +39,8 @@ internal sealed class AppProxyGuiForm : Form
     private const int CompactRowHeight = 36;
     private const int ButtonHeight = 32;
     private const int HomeProxyHeight = 80;
-    private const int HomeColumnsHeight = 220;
-    private const int AiAppCheckRowsHeight = 88;
+    private const int HomeColumnsHeight = 240;
+    private const int AiAppCheckRowsHeight = 114;
     private const int TargetSourceHeight = 120;
     private const int ConfigGroupHeight = 82;
     private const string ManualTargetPresetText = "手动选择";
@@ -78,6 +78,7 @@ internal sealed class AppProxyGuiForm : Form
     private readonly CheckBox _chatGptCheck = new();
     private readonly CheckBox _cursorCheck = new();
     private readonly CheckBox _claudeCheck = new();
+    private readonly CheckBox _cindyCheck = new();
     private readonly CheckBox _antigravityCheck = new();
     private readonly CheckBox _antigravityIdeCheck = new();
     private readonly CheckBox _steamCheck = new();
@@ -182,6 +183,7 @@ internal sealed class AppProxyGuiForm : Form
         _trayMenu.Items.Add(openItem);
         _trayMenu.Items.Add(new ToolStripSeparator());
         _trayMenu.Items.Add(exitItem);
+        DarkTheme.StyleContextMenu(_trayMenu);
 
         _trayIcon.Text = "EasyProxy";
         _trayIcon.Icon = Icon ?? SystemIcons.Application;
@@ -252,7 +254,7 @@ internal sealed class AppProxyGuiForm : Form
             RowCount = 2,
             Padding = new Padding(0)
         };
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         Controls.Add(root);
 
@@ -278,7 +280,7 @@ internal sealed class AppProxyGuiForm : Form
 
     private MenuStrip BuildMainMenu()
     {
-        _mainMenu.Dock = DockStyle.Top;
+        _mainMenu.Dock = DockStyle.Fill;
         _mainMenu.Margin = new Padding(0);
 
         var helpMenu = new ToolStripMenuItem("帮助");
@@ -531,9 +533,14 @@ internal sealed class AppProxyGuiForm : Form
         checkTable.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         checkTable.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
 
+        checkTable.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+
+        checkTable.RowCount = 4;
+
         ConfigureCheck(_chatGptCheck, "ChatGPT 应用");
         ConfigureCheck(_cursorCheck, "Cursor 应用");
         ConfigureCheck(_claudeCheck, "Claude 应用");
+        ConfigureCheck(_cindyCheck, "Cindy 应用");
         ConfigureCheck(_antigravityCheck, "Antigravity 应用");
         ConfigureCheck(_antigravityIdeCheck, "Antigravity IDE");
         ConfigureCheck(_steamCheck, "Steam（网页）");
@@ -555,6 +562,7 @@ internal sealed class AppProxyGuiForm : Form
         checkTable.Controls.Add(_antigravityCheck, 1, 1);
         checkTable.Controls.Add(_antigravityIdeCheck, 0, 2);
         checkTable.Controls.Add(_steamCheck, 1, 2);
+        checkTable.Controls.Add(_cindyCheck, 0, 3);
 
         table.Controls.Add(checkTable, 0, 0);
 
@@ -1056,7 +1064,7 @@ internal sealed class AppProxyGuiForm : Form
                 : _proxyUriText.Text.Trim();
             var scripts = new List<string>();
 
-            var checkBoxes = new[] { _chatGptCheck, _cursorCheck, _claudeCheck, _antigravityCheck, _antigravityIdeCheck, _steamCheck };
+            var checkBoxes = new[] { _chatGptCheck, _cursorCheck, _claudeCheck, _cindyCheck, _antigravityCheck, _antigravityIdeCheck, _steamCheck };
             foreach (var cb in checkBoxes)
             {
                 if (cb.Checked && cb.Tag is TargetApplicationPreset app)
@@ -1199,6 +1207,7 @@ internal sealed class AppProxyGuiForm : Form
         UpdateAiAppCheckbox(_chatGptCheck, "chatgpt", "ChatGPT 应用");
         UpdateAiAppCheckbox(_cursorCheck, "cursor", "Cursor 应用");
         UpdateAiAppCheckbox(_claudeCheck, "claude", "Claude 应用");
+        UpdateAiAppCheckbox(_cindyCheck, "cindy", "Cindy 应用");
         UpdateAiAppCheckbox(_antigravityCheck, "antigravity", "Antigravity 应用");
         UpdateAiAppCheckbox(_antigravityIdeCheck, "antigravity-ide", "Antigravity IDE");
         UpdateAiAppCheckbox(_steamCheck, "steam", "Steam（网页）");

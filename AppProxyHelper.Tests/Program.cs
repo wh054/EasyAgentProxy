@@ -29,7 +29,9 @@ internal static class Program
             ("packaged app launch helper starts the executable before package activation", PackagedAppLaunchHelperStartsExecutableBeforeActivation),
             ("ChatGPT launcher resolves the current package without Get-AppxPackage", ChatGptLauncherResolvesCurrentPackageWithoutAppxCmdlet),
             ("AppX package roots prefer the newest registry package", AppxPackageRootsPreferNewestRegistryPackage),
-            ("desktop discovery rejects standalone CLI executables", DesktopDiscoveryRejectsStandaloneCliExecutables)
+            ("desktop discovery rejects standalone CLI executables", DesktopDiscoveryRejectsStandaloneCliExecutables),
+            ("cindy candidates resolve standard and uninstall paths", CindyCandidatesResolveStandardAndUninstallPaths),
+            ("cindy launcher uses http proxy and restarts unproxied instance", CindyLauncherUsesHttpProxyAndRestartsUnproxiedInstance)
         };
 
         var failures = 0;
@@ -490,6 +492,49 @@ internal static class Program
             AssertEqual(desktop, TargetApplicationCatalog.GetDesktopExecutableCandidate(
                 Path.Combine(directory, "resources", "ChatGPT.exe"))!, "bundled CLI resolves desktop");
         });
+    }
+
+    private static void CindyCandidatesResolveStandardAndUninstallPaths()
+    {
+        var candidates = TargetApplicationCatalog.BuildCindyCandidates(
+            new[] { @"C:\Users\me\AppData\Local" },
+            new[] { @"C:\Program Files" },
+            new[]
+            {
+                "\"D:\\Custom\\Cindy\\Uninstall Cindy.exe\" /allusers",
+                @"E:\Icons\Cindy\uninstallerIcon.ico,0",
+                @"F:\Direct\Cindy"
+            });
+
+        AssertEqual(@"C:\Users\me\AppData\Local\Programs\Cindy\Cindy.exe", candidates[0], "local appdata candidate");
+        AssertEqual(@"C:\Program Files\Cindy\Cindy.exe", candidates[1], "program files candidate");
+        AssertEqual(@"D:\Custom\Cindy\Cindy.exe", candidates[2], "uninstall string candidate");
+        AssertEqual(@"E:\Icons\Cindy\Cindy.exe", candidates[3], "display icon candidate");
+        AssertEqual(@"F:\Direct\Cindy\Cindy.exe", candidates[4], "install location candidate");
+    }
+
+    private static void CindyLauncherUsesHttpProxyAndRestartsUnproxiedInstance()
+    {
+        var profile = ProxyEnvironmentProfile.Create("socks5://127.0.0.1:7890");
+        var executablePath = @"C:\Program Files\Cindy\Cindy.exe";
+        var script = ProxyLauncherScriptGenerator.BuildScript(
+            executablePath,
+            profile,
+            antigravityRelayScriptPath: null,
+            includeAntigravityLanguageServerShim: false,
+            resolveChatGptAtLaunch: false,
+            resolveClaudeAtLaunch: false);
+
+        AssertContains(script, "set \"HTTP_PROXY=http://127.0.0.1:7890\"");
+        AssertContains(script, "set \"HTTPS_PROXY=http://127.0.0.1:7890\"");
+        AssertContains(script, "\"--proxy-server=http://127.0.0.1:7890\"");
+        AssertContains(script, "Get-Process -Name 'Cindy'");
+        AssertContains(script, "$_.CommandLine -match '--proxy-server='");
+        AssertDoesNotContain(script, "set \"ALL_PROXY=socks5://127.0.0.1:7890\"");
+        AssertEqual("Cindy-Proxy.lnk", ProxyLauncherScriptGenerator.GetShortcutName(executablePath, "Cindy 应用")!, "cindy shortcut name");
+        AssertContains(
+            ProxyLauncherScriptGenerator.GetDefaultOutputDirectory(executablePath, "Cindy 应用"),
+            Path.Combine("EasyProxy", "Cindy"));
     }
 
     private static void WithTempDirectory(Action<string> body)

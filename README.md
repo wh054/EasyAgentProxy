@@ -14,7 +14,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-blue)
 ![.NET](https://img.shields.io/badge/.NET-10-512BD4)
 
-EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Antigravity 和 Steam 统一生成 `*-Proxy` 快捷方式。填写代理地址、勾选应用，即可从桌面或开始菜单使用新入口启动。
+EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Cindy、Antigravity 和 Steam 统一生成 `*-Proxy` 快捷方式。填写代理地址、勾选应用，即可从桌面或开始菜单使用新入口启动。
 
 本仓库名为 **EasyAgentProxy**，应用及可执行文件名称为 **EasyProxy / EasyProxy.exe**。使用前需要准备可用的上游代理服务。
 
@@ -37,6 +37,7 @@ EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Antigravity �
 | ChatGPT Desktop | `chatgpt` | `ChatGPT-Proxy` | 动态解析 MSIX 安装目录，持久化后端代理变量 |
 | Cursor | `cursor` | `Cursor-Proxy` | 合并编辑器代理设置 |
 | Claude Desktop | `claude` | `Claude-Proxy` | HTTP 兼容代理、MSIX 启动回退及 Cowork 服务检查 |
+| Cindy | `cindy` | `Cindy-Proxy` | HTTP 兼容代理、无代理后台实例自动重启 |
 | Antigravity | `antigravity` | `Antigravity-Proxy` | CloudCode relay 与 language server shim |
 | Antigravity IDE | `antigravity-ide` | `Antigravity IDE-Proxy` | CloudCode relay 与 language server 旁路副本 |
 | Steam（网页） | `steam` | `Steam-Proxy` | 网页域名白名单、Hosts 与证书生命周期管理 |
@@ -94,6 +95,7 @@ EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Antigravity �
 | ChatGPT | 将后端代理变量合并到 `%CODEX_HOME%\.env`；未设置 `CODEX_HOME` 时使用 `%USERPROFILE%\.codex\.env`，保留其他配置 |
 | Cursor | 合并 `%APPDATA%\Cursor\User\settings.json` 中的代理及 language server 环境设置 |
 | Claude | 使用 HTTP 兼容代理，并合并 `%USERPROFILE%\.claude\settings.json` 的 `env`；启动时按需尝试启动已有的 `CoworkVMService` |
+| Cindy | 使用 HTTP 兼容代理参数与环境变量，脚本写入 `%LOCALAPPDATA%\EasyProxy\Cindy`；若检测到未挂代理的后台单例进程会先重启再拉起 |
 | Antigravity 系列 | 同步编辑器设置，并准备本机 relay 和对应的 language server 适配 |
 
 ChatGPT、Claude 的 MSIX 路径从当前用户的 AppX 注册表项读取，并按版本号选择最新包，失败时回退到 WindowsApps 目录枚举。启动时再次解析路径，先尝试直接运行，失败后通过包激活启动；此流程避免依赖可能阻塞的 `Get-AppxPackage` 查询。

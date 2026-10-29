@@ -52,7 +52,21 @@ internal static class ProxyLauncherScriptGenerator
         var directory = string.IsNullOrWhiteSpace(outputDirectory)
             ? GetDefaultOutputDirectory(fullExecutablePath, displayName)
             : Path.GetFullPath(outputDirectory);
-        Directory.CreateDirectory(directory);
+        try
+        {
+            Directory.CreateDirectory(directory);
+        }
+        catch (Exception ex) when (string.IsNullOrWhiteSpace(outputDirectory) && (ex is UnauthorizedAccessException or IOException))
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(localAppData))
+            {
+                throw;
+            }
+
+            directory = Path.Combine(localAppData, "EasyProxy", MakeSafeFileName(displayName));
+            Directory.CreateDirectory(directory);
+        }
 
         var isAntigravity = AntigravityCloudCodeRelay.IsAntigravityExecutable(fullExecutablePath);
         var usesAntigravityRelay = AntigravityCloudCodeRelay.UsesCloudCodeRelay(fullExecutablePath);
@@ -265,8 +279,17 @@ internal static class ProxyLauncherScriptGenerator
         throw new InvalidOperationException("无法定位 EasyProxy 启动程序，请从完整的 EasyProxy 程序目录运行后重新生成 Steam 入口。");
     }
 
-    private static string GetDefaultOutputDirectory(string executablePath, string displayName)
+    internal static string GetDefaultOutputDirectory(string executablePath, string displayName)
     {
+        if (IsCindyExecutable(executablePath, displayName))
+        {
+            var cindyLocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(cindyLocalAppData))
+            {
+                return Path.Combine(cindyLocalAppData, "EasyProxy", "Cindy");
+            }
+        }
+
         if ((IsChatGptExecutable(executablePath, displayName) || IsClaudeExecutable(executablePath, displayName))
             && TryGetWindowsAppPackageLocalCache(executablePath, out var appDirectory))
         {
@@ -318,6 +341,11 @@ internal static class ProxyLauncherScriptGenerator
             return "ClaudeProxy.cmd";
         }
 
+        if (IsCindyExecutable(executablePath, displayName))
+        {
+            return "CindyProxy.cmd";
+        }
+
         return MakeSafeFileName($"{displayName}Proxy.cmd");
     }
 
@@ -346,13 +374,14 @@ internal static class ProxyLauncherScriptGenerator
         bool resolveChatGptAtLaunch,
         bool resolveClaudeAtLaunch)
     {
-        var chromiumProxyUri = resolveClaudeAtLaunch
+        var isCindy = IsCindyExecutable(executablePath, string.Empty);
+        var chromiumProxyUri = resolveClaudeAtLaunch || isCindy
             ? profile.HttpProxyUri
             : profile.ChromiumProxyUri;
         var arguments = ConfigLoader.BuildDefaultChromiumProxyArguments(chromiumProxyUri)
             .Select(EscapeCommandArgument);
         var joinedArguments = string.Join(" ", arguments);
-        var proxyEnvironmentVariables = resolveClaudeAtLaunch
+        var proxyEnvironmentVariables = resolveClaudeAtLaunch || isCindy
             ? profile.GetHttpProxyEnvironmentVariables()
             : profile.GetEnvironmentVariables();
         if (Path.GetFileName(executablePath).Equals("Cursor.exe", StringComparison.OrdinalIgnoreCase))
@@ -381,6 +410,11 @@ internal static class ProxyLauncherScriptGenerator
         {
             preLaunchLines = BuildClaudeAppxResolutionLines(executablePath) + BuildClaudeVmServiceStartLine() + preLaunchLines;
             targetExecutable = "%EASYPROXY_TARGET_EXE%";
+        }
+
+        else if (isCindy)
+        {
+            preLaunchLines = BuildCindySingleInstancePreLaunchLine() + preLaunchLines;
         }
 
         // Newer ChatGPT MSIX packages deny CreateProcess on the exe inside
@@ -546,6 +580,20 @@ internal static class ProxyLauncherScriptGenerator
             "Claude",
             new[] { @"app\claude.exe" },
             "claude.exe");
+    }
+
+    private static string BuildCindySingleInstancePreLaunchLine()
+    {
+        return "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
+            + "$procs = @(Get-Process -Name 'Cindy' -ErrorAction SilentlyContinue); "
+            + "if ($procs.Count -gt 0) { "
+            + "$proxied = Get-CimInstance Win32_Process -Filter \\\"Name = 'Cindy.exe'\\\" -ErrorAction SilentlyContinue "
+            + "| Where-Object { $_.CommandLine -match '--proxy-server=' } | Select-Object -First 1; "
+            + "if (-not $proxied) { "
+            + "$procs | Stop-Process -Force -ErrorAction SilentlyContinue; "
+            + "for ($i = 0; $i -lt 20; $i++) { if (-not (Get-Process -Name 'Cindy' -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 200 } "
+            + "} }\" >nul 2>nul"
+            + Environment.NewLine;
     }
 
     private static string BuildClaudeVmServiceStartLine()
@@ -820,6 +868,11 @@ internal static class ProxyLauncherScriptGenerator
             return "Claude-Proxy.lnk";
         }
 
+        if (IsCindyExecutable(executablePath, displayName))
+        {
+            return "Cindy-Proxy.lnk";
+        }
+
         return string.IsNullOrWhiteSpace(displayName)
             ? null
             : MakeSafeFileName(displayName + "-Proxy") + ".lnk";
@@ -940,6 +993,12 @@ internal static class ProxyLauncherScriptGenerator
         return Path.GetFileNameWithoutExtension(executablePath).Equals("claude", StringComparison.OrdinalIgnoreCase)
             || executablePath.Contains("Claude", StringComparison.OrdinalIgnoreCase)
             || displayName.Contains("Claude", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsCindyExecutable(string executablePath, string displayName)
+    {
+        return Path.GetFileNameWithoutExtension(executablePath).Equals("Cindy", StringComparison.OrdinalIgnoreCase)
+            || displayName.Contains("Cindy", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsWindowsAppsPath(string path)

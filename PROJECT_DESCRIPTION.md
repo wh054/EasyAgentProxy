@@ -53,6 +53,16 @@ Cursor 使用 Chromium 参数、环境变量和用户 settings 注入。脚本�
 
 生成入口为 `Cursor-Proxy.lnk`。
 
+### Cindy
+
+Cindy 使用 HTTP 兼容的 Chromium 代理参数与 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` 环境变量，使内置 `codex-proxy`、`anthropic-compat-proxy`、`outbound-fetch` 以及派生的 Codex/Claude Code/Pi 子进程统一走代理并豁免本机回环。由于 Cindy 常安装在只读的 `%ProgramFiles%\Cindy` 且具备热更新，代理脚本放到：
+
+```text
+%LOCALAPPDATA%\EasyProxy\Cindy
+```
+
+启动脚本在拉起前会检查是否已有未带 `--proxy-server=` 的 `Cindy.exe` 驻留后台/托盘；若有则先结束旧实例再启动，避免 Electron 单例锁将启动转交给无代理旧进程。生成入口为 `Cindy-Proxy.lnk`。
+
 ### Antigravity
 
 新版 Antigravity 除了 Chromium 参数和环境变量，还需要 CloudCode relay 与 language server shim。
@@ -152,7 +162,7 @@ CLI 保留 `steam start [--proxy URI | --direct]`、`steam stop`、`steam status
 - `AppProxyHelper/ProxyEnvironmentProfile.cs`：统一生成 Chromium 参数、HTTP(S)/gRPC 代理环境变量和 no-proxy 变量。
 - `AppProxyHelper/KnownEditorProxySettings.cs`：同步 Cursor、Antigravity、Antigravity IDE 的 VS Code 风格代理设置，并持久化 ChatGPT 后端使用的 `.env` 代理变量。
 - `AppProxyHelper/ProxyLauncherScriptGenerator.cs`：生成应用目录脚本和 `*-Proxy` 快捷方式，包含 Steam 后台就绪后启动客户端的专用脚本。
-- `AppProxyHelper/TargetApplicationCatalog.cs`：自动发现 ChatGPT、Cursor、Claude、Antigravity、Antigravity IDE 和 Steam。
+- `AppProxyHelper/TargetApplicationCatalog.cs`：自动发现 ChatGPT、Cursor、Claude、Cindy、Antigravity、Antigravity IDE 和 Steam。
 - `AppProxyHelper/AntigravityCloudCodeRelay.cs`：Antigravity 系列 CloudCode 本机 relay。
 - `AppProxyHelper/AntigravityLanguageServerShim.cs`：Antigravity 主应用 shim 与 Antigravity IDE patched server 副本生成。
 - `AppProxyHelper/AppProxyGui.cs`：WinForms GUI。

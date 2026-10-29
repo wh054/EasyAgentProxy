@@ -43,7 +43,7 @@ internal sealed class CliContextMenuDialog : Form
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 4,
-            Padding = new Padding(10)
+            Padding = new Padding(14, 12, 14, 12)
         };
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, RowHeight));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, RowHeight));

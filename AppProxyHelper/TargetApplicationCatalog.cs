@@ -15,6 +15,7 @@ internal static class TargetApplicationCatalog
         AddTargetPreset(presets, "chatgpt", "ChatGPT 应用", GetChatGptCandidates());
         AddTargetPreset(presets, "cursor", "Cursor 应用", GetCursorCandidates());
         AddTargetPreset(presets, "claude", "Claude 应用", GetClaudeCandidates());
+        AddTargetPreset(presets, "cindy", "Cindy 应用", GetCindyCandidates());
         AddTargetPreset(presets, "antigravity", "Antigravity 应用", GetAntigravityCandidates());
         AddTargetPreset(presets, "antigravity-ide", "Antigravity IDE", GetAntigravityIdeCandidates());
         AddTargetPreset(presets, "steam", "Steam", GetSteamCandidates());
@@ -255,6 +256,183 @@ internal static class TargetApplicationCatalog
                 yield return desktopExecutable;
             }
         }
+    }
+
+    private static IEnumerable<string> GetCindyCandidates()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var candidates = BuildCindyCandidates(
+            string.IsNullOrWhiteSpace(localAppData) ? Array.Empty<string?>() : new string?[] { localAppData },
+            GetProgramFilesDirectories(),
+            ReadCindyUninstallLocations());
+        foreach (var candidate in candidates)
+        {
+            yield return candidate;
+        }
+
+        foreach (var executable in FindExecutablesOnPath("Cindy.exe"))
+        {
+            var desktopExecutable = GetDesktopExecutableCandidate(executable);
+            if (desktopExecutable is not null)
+            {
+                yield return desktopExecutable;
+            }
+        }
+    }
+
+    internal static IReadOnlyList<string> BuildCindyCandidates(
+        IEnumerable<string?> localAppDataDirectories,
+        IEnumerable<string?> programFilesDirectories,
+        IEnumerable<string?> uninstallLocations)
+    {
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddDirectoryCandidate(string? directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                return;
+            }
+
+            try
+            {
+                var path = directory.Trim().Trim('"').Replace('/', Path.DirectorySeparatorChar);
+                if (!Path.IsPathFullyQualified(path))
+                {
+                    return;
+                }
+
+                var candidate = Path.GetFullPath(Path.Combine(path, "Cindy.exe"));
+                if (Path.GetFileName(candidate).Equals("Cindy.exe", StringComparison.OrdinalIgnoreCase)
+                    && seen.Add(candidate))
+                {
+                    candidates.Add(candidate);
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                // Ignore malformed paths from registry entries.
+            }
+        }
+
+        void AddUninstallHint(string? rawValue)
+        {
+            if (string.IsNullOrWhiteSpace(rawValue))
+            {
+                return;
+            }
+
+            var trimmed = rawValue.Trim();
+            string pathPart;
+            if (trimmed.StartsWith("\"", StringComparison.Ordinal))
+            {
+                var closingQuote = trimmed.IndexOf('"', 1);
+                pathPart = closingQuote > 1 ? trimmed[1..closingQuote] : trimmed.Trim('"');
+            }
+            else
+            {
+                var commaIndex = trimmed.IndexOf(',', StringComparison.Ordinal);
+                if (commaIndex > 0)
+                {
+                    trimmed = trimmed[..commaIndex];
+                }
+
+                var exeIndex = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                pathPart = exeIndex > 0 ? trimmed[..(exeIndex + 4)] : trimmed;
+            }
+
+            try
+            {
+                pathPart = pathPart.Trim().Replace('/', Path.DirectorySeparatorChar);
+                if (!Path.IsPathFullyQualified(pathPart))
+                {
+                    return;
+                }
+
+                var fullPath = Path.GetFullPath(pathPart);
+                var extension = Path.GetExtension(fullPath);
+                var directory = extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+                    || extension.Equals(".ico", StringComparison.OrdinalIgnoreCase)
+                    ? Path.GetDirectoryName(fullPath)
+                    : fullPath;
+                AddDirectoryCandidate(directory);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                // Ignore malformed registry hints.
+            }
+        }
+
+        foreach (var localAppData in localAppDataDirectories.Where(static path => !string.IsNullOrWhiteSpace(path)))
+        {
+            AddDirectoryCandidate(Path.Combine(localAppData!, "Programs", "Cindy"));
+            AddDirectoryCandidate(Path.Combine(localAppData!, "Programs", "cindy"));
+        }
+
+        foreach (var programFiles in programFilesDirectories.Where(static path => !string.IsNullOrWhiteSpace(path)))
+        {
+            AddDirectoryCandidate(Path.Combine(programFiles!, "Cindy"));
+        }
+
+        foreach (var hint in uninstallLocations)
+        {
+            AddUninstallHint(hint);
+        }
+
+        return candidates;
+    }
+
+    private static IReadOnlyList<string> ReadCindyUninstallLocations()
+    {
+        var values = new List<string>();
+        if (!OperatingSystem.IsWindows())
+        {
+            return values;
+        }
+
+        const string uninstallKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+        foreach (var hive in new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
+        {
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                try
+                {
+                    using var root = RegistryKey.OpenBaseKey(hive, view);
+                    using var uninstallKey = root.OpenSubKey(uninstallKeyPath, writable: false);
+                    if (uninstallKey is null)
+                    {
+                        continue;
+                    }
+
+                    foreach (var subKeyName in uninstallKey.GetSubKeyNames())
+                    {
+                        using var subKey = uninstallKey.OpenSubKey(subKeyName, writable: false);
+                        var displayName = subKey?.GetValue("DisplayName") as string;
+                        if (string.IsNullOrWhiteSpace(displayName)
+                            || (!displayName.Equals("Cindy", StringComparison.OrdinalIgnoreCase)
+                                && !displayName.StartsWith("Cindy ", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue;
+                        }
+
+                        foreach (var field in new[] { "InstallLocation", "DisplayIcon", "UninstallString" })
+                        {
+                            if (subKey?.GetValue(field) is string value && !string.IsNullOrWhiteSpace(value))
+                            {
+                                values.Add(value);
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+                {
+                    // Registry discovery is optional; retain standard installation fallbacks.
+                }
+            }
+        }
+
+        return values;
     }
 
     private static IEnumerable<string> GetAntigravityCandidates()
