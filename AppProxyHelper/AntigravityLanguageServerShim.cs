@@ -1,16 +1,37 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace AppProxyHelper;
 
 internal static class AntigravityLanguageServerShim
 {
+    private const int CurrentPatchSchemaVersion = 1;
     private const string RealLanguageServerEnv = "EASYPROXY_ANTIGRAVITY_REAL_LS";
     private const string OriginalLanguageServerName = "language_server.easyproxy-original.exe";
     private const string PristineLanguageServerName = "language_server.easyproxy-pristine.exe";
     private const string IdeLanguageServerName = "language_server_windows_x64.exe";
-    private const string IdePristineLanguageServerName = "language_server_windows_x64.easyproxy-pristine.exe";
     private const string IdePatchedLanguageServerName = "language_server_windows_x64.easyproxy-patched.exe";
+
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        AllowTrailingCommas = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        WriteIndented = true
+    };
+
+    private sealed record AntigravityShimState(
+        string LastInstalledShimHash,
+        string LastPristineHash,
+        int PatchSchemaVersion);
+
+    private sealed record IdeCacheEntry(
+        long Length,
+        long LastWriteTimeUtcTicks,
+        string SourceSha256,
+        int PatchSchemaVersion,
+        string PatchedPath);
 
     public static bool ShouldRun(string[] args)
     {
@@ -107,56 +128,330 @@ internal static class AntigravityLanguageServerShim
             : Path.Combine(binDirectory, "language_server.exe");
     }
 
-    public static void InstallForAntigravity(string antigravityExecutablePath, string shimExecutablePath)
+    public static void InstallForAntigravity(
+        string antigravityExecutablePath,
+        string shimExecutablePath,
+        string? stateDirectory = null)
     {
         var binDirectory = GetBinDirectory(antigravityExecutablePath);
         var languageServerPath = Path.Combine(binDirectory, "language_server.exe");
         var patchedOriginalPath = Path.Combine(binDirectory, OriginalLanguageServerName);
         var pristineOriginalPath = Path.Combine(binDirectory, PristineLanguageServerName);
+        if (!File.Exists(languageServerPath))
+        {
+            throw new FileNotFoundException("Antigravity language server was not found.", languageServerPath);
+        }
+
+        var shimHash = ComputeFileSha256(shimExecutablePath);
+        var currentLanguageServerHash = ComputeFileSha256(languageServerPath);
+        var stateFilePath = GetShimStateFilePath(binDirectory, stateDirectory);
+        var previousState = TryLoadShimState(stateFilePath);
+
+        var isCurrentShim = string.Equals(currentLanguageServerHash, shimHash, StringComparison.OrdinalIgnoreCase);
+        var isKnownShim = isCurrentShim || IsInstalledShimBinary(languageServerPath, currentLanguageServerHash, previousState);
+
+        if (isCurrentShim
+            && File.Exists(patchedOriginalPath)
+            && File.Exists(pristineOriginalPath)
+            && previousState?.PatchSchemaVersion == CurrentPatchSchemaVersion)
+        {
+            return;
+        }
 
         KillProcessesByPath(patchedOriginalPath, languageServerPath);
 
         RetryOnFileLock(() =>
         {
-            if (!File.Exists(pristineOriginalPath))
+            if (!isKnownShim)
             {
-                File.Copy(
-                    File.Exists(patchedOriginalPath) ? patchedOriginalPath : languageServerPath,
-                    pristineOriginalPath,
-                    overwrite: false);
+                // First install, or Antigravity updated and overwrote language_server.exe with a new binary.
+                File.Copy(languageServerPath, pristineOriginalPath, overwrite: true);
+                File.Copy(pristineOriginalPath, patchedOriginalPath, overwrite: true);
+                PatchCloudCodeUrls(patchedOriginalPath);
+            }
+            else
+            {
+                if (!File.Exists(pristineOriginalPath))
+                {
+                    if (!File.Exists(patchedOriginalPath))
+                    {
+                        throw new FileNotFoundException(
+                            "Antigravity pristine language server backup was not found.",
+                            pristineOriginalPath);
+                    }
+
+                    File.Copy(patchedOriginalPath, pristineOriginalPath, overwrite: false);
+                }
+
+                if (!File.Exists(patchedOriginalPath)
+                    || previousState?.PatchSchemaVersion != CurrentPatchSchemaVersion)
+                {
+                    File.Copy(pristineOriginalPath, patchedOriginalPath, overwrite: true);
+                    PatchCloudCodeUrls(patchedOriginalPath);
+                }
             }
 
-            File.Copy(pristineOriginalPath, patchedOriginalPath, overwrite: true);
-            PatchCloudCodeUrls(patchedOriginalPath);
-            File.Copy(shimExecutablePath, languageServerPath, overwrite: true);
+            if (!isCurrentShim)
+            {
+                File.Copy(shimExecutablePath, languageServerPath, overwrite: true);
+            }
+
+            var pristineHash = ComputeFileSha256(pristineOriginalPath);
+            SaveShimState(stateFilePath, new AntigravityShimState(shimHash, pristineHash, CurrentPatchSchemaVersion));
         });
     }
 
-    public static string InstallForAntigravityIde(string antigravityIdeExecutablePath)
+    public static string InstallForAntigravityIde(
+        string antigravityIdeExecutablePath,
+        string? cacheRootDirectory = null)
     {
         var binDirectory = GetIdeBinDirectory(antigravityIdeExecutablePath);
-        var languageServerPath = Path.Combine(binDirectory, IdeLanguageServerName);
-        var pristineOriginalPath = Path.Combine(binDirectory, IdePristineLanguageServerName);
-        var patchedLanguageServerPath = Path.Combine(binDirectory, IdePatchedLanguageServerName);
-
+        var languageServerPath = Path.GetFullPath(Path.Combine(binDirectory, IdeLanguageServerName));
         if (!File.Exists(languageServerPath))
         {
             throw new FileNotFoundException("Antigravity IDE language server was not found.", languageServerPath);
         }
 
-        KillProcessesByPath(patchedLanguageServerPath);
+        var resolvedCacheRoot = string.IsNullOrWhiteSpace(cacheRootDirectory)
+            ? GetDefaultIdeCacheRootDirectory()
+            : Path.GetFullPath(cacheRootDirectory);
+        Directory.CreateDirectory(resolvedCacheRoot);
 
-        RetryOnFileLock(() =>
+        var sourceInfo = new FileInfo(languageServerPath);
+        var indexPath = Path.Combine(resolvedCacheRoot, "index.json");
+        var index = TryLoadIdeCacheIndex(indexPath);
+        if (index.TryGetValue(languageServerPath, out var existingEntry)
+            && existingEntry.Length == sourceInfo.Length
+            && existingEntry.LastWriteTimeUtcTicks == sourceInfo.LastWriteTimeUtc.Ticks
+            && existingEntry.PatchSchemaVersion == CurrentPatchSchemaVersion
+            && !string.IsNullOrWhiteSpace(existingEntry.PatchedPath)
+            && File.Exists(existingEntry.PatchedPath))
         {
-            if (!File.Exists(pristineOriginalPath))
+            return existingEntry.PatchedPath;
+        }
+
+        var sourceSha256 = ComputeFileSha256(languageServerPath);
+        var versionFolderName = $"{sourceSha256[..16]}-v{CurrentPatchSchemaVersion}";
+        var versionDirectory = Path.Combine(resolvedCacheRoot, versionFolderName);
+        Directory.CreateDirectory(versionDirectory);
+
+        var patchedLanguageServerPath = Path.Combine(versionDirectory, IdePatchedLanguageServerName);
+        if (!File.Exists(patchedLanguageServerPath))
+        {
+            var tempPath = patchedLanguageServerPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                File.Copy(languageServerPath, pristineOriginalPath, overwrite: false);
+                File.Copy(languageServerPath, tempPath, overwrite: true);
+                PatchCloudCodeUrls(tempPath);
+                try
+                {
+                    File.Move(tempPath, patchedLanguageServerPath, overwrite: false);
+                }
+                catch (IOException) when (File.Exists(patchedLanguageServerPath))
+                {
+                }
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try
+                    {
+                        File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        index[languageServerPath] = new IdeCacheEntry(
+            sourceInfo.Length,
+            sourceInfo.LastWriteTimeUtc.Ticks,
+            sourceSha256,
+            CurrentPatchSchemaVersion,
+            patchedLanguageServerPath);
+        SaveIdeCacheIndex(indexPath, index);
+        PruneUnusedIdeCacheFolders(resolvedCacheRoot, index.Values);
+        return patchedLanguageServerPath;
+    }
+
+    internal static string GetDefaultIdeCacheRootDirectory()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return string.IsNullOrWhiteSpace(localAppData)
+            ? Path.Combine(AppContext.BaseDirectory, "AntigravityIDE", "cache")
+            : Path.Combine(localAppData, "EasyProxy", "AntigravityIDE", "cache");
+    }
+
+    private static string GetShimStateFilePath(string binDirectory, string? stateDirectory)
+    {
+        var root = string.IsNullOrWhiteSpace(stateDirectory)
+            ? GetDefaultShimStateDirectory()
+            : Path.GetFullPath(stateDirectory);
+        var key = Convert.ToHexString(
+            SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(binDirectory).ToUpperInvariant())))[..12];
+        return Path.Combine(root, $"shim-state-{key}.json");
+    }
+
+    private static string GetDefaultShimStateDirectory()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return string.IsNullOrWhiteSpace(localAppData)
+            ? Path.Combine(AppContext.BaseDirectory, "Antigravity")
+            : Path.Combine(localAppData, "EasyProxy", "Antigravity");
+    }
+
+    private static bool IsInstalledShimBinary(
+        string languageServerPath,
+        string currentLanguageServerHash,
+        AntigravityShimState? previousState)
+    {
+        if (previousState is not null
+            && !string.IsNullOrWhiteSpace(previousState.LastInstalledShimHash)
+            && string.Equals(currentLanguageServerHash, previousState.LastInstalledShimHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        try
+        {
+            var versionInfo = FileVersionInfo.GetVersionInfo(languageServerPath);
+            if (string.Equals(versionInfo.ProductName, "EasyProxy", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(versionInfo.InternalName, "EasyProxy.dll", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private static string ComputeFileSha256(string filePath)
+    {
+        using var stream = File.OpenRead(filePath);
+        return Convert.ToHexString(SHA256.HashData(stream));
+    }
+
+    private static AntigravityShimState? TryLoadShimState(string stateFilePath)
+    {
+        try
+        {
+            if (!File.Exists(stateFilePath))
+            {
+                return null;
             }
 
-            File.Copy(pristineOriginalPath, patchedLanguageServerPath, overwrite: true);
-            PatchCloudCodeUrls(patchedLanguageServerPath);
-        });
-        return patchedLanguageServerPath;
+            var json = File.ReadAllText(stateFilePath);
+            return string.IsNullOrWhiteSpace(json)
+                ? null
+                : JsonSerializer.Deserialize<AntigravityShimState>(json, JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void SaveShimState(string stateFilePath, AntigravityShimState state)
+    {
+        var directory = Path.GetDirectoryName(stateFilePath);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        WriteTextAtomically(stateFilePath, JsonSerializer.Serialize(state, JsonOptions));
+    }
+
+    private static Dictionary<string, IdeCacheEntry> TryLoadIdeCacheIndex(string indexPath)
+    {
+        try
+        {
+            if (!File.Exists(indexPath))
+            {
+                return new Dictionary<string, IdeCacheEntry>(StringComparer.OrdinalIgnoreCase);
+            }
+
+            var json = File.ReadAllText(indexPath);
+            var loaded = string.IsNullOrWhiteSpace(json)
+                ? null
+                : JsonSerializer.Deserialize<Dictionary<string, IdeCacheEntry>>(json, JsonOptions);
+            return loaded is null
+                ? new Dictionary<string, IdeCacheEntry>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, IdeCacheEntry>(loaded, StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, IdeCacheEntry>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void SaveIdeCacheIndex(string indexPath, Dictionary<string, IdeCacheEntry> index)
+    {
+        WriteTextAtomically(indexPath, JsonSerializer.Serialize(index, JsonOptions));
+    }
+
+    private static void PruneUnusedIdeCacheFolders(string cacheRoot, IEnumerable<IdeCacheEntry> activeEntries)
+    {
+        try
+        {
+            var activeDirectories = activeEntries
+                .Select(entry => Path.GetDirectoryName(entry.PatchedPath))
+                .Where(static path => !string.IsNullOrWhiteSpace(path))
+                .Select(static path => Path.GetFullPath(path!))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var subDirectory in Directory.EnumerateDirectories(cacheRoot))
+            {
+                var fullSubDirectory = Path.GetFullPath(subDirectory);
+                if (activeDirectories.Contains(fullSubDirectory))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    Directory.Delete(fullSubDirectory, recursive: true);
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void WriteTextAtomically(string destinationPath, string content)
+    {
+        var tempPath = destinationPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(
+                tempPath,
+                content,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tempPath, destinationPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try
+                {
+                    File.Delete(tempPath);
+                }
+                catch
+                {
+                }
+            }
+        }
     }
 
     public static IEnumerable<KeyValuePair<string, string>> GetEnvironmentVariables(

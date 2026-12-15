@@ -4,69 +4,97 @@ internal static class SteamLauncherTests
 {
     public static IEnumerable<(string Name, Action Body)> Cases =>
     [
-        ("Steam launcher renders the dedicated session command", LauncherRendersDedicatedSessionCommand),
-        ("Steam launcher renders quoted literal CMD metacharacters", LauncherRendersLiteralMetacharacters),
-        ("Steam launcher renders the dotnet assembly helper fallback", LauncherRendersAssemblyHelper),
-        ("Steam hidden launcher runs a fixed relative command without expanding its directory", HiddenLauncherUsesFixedRelativeCommand),
+        ("Steam shortcut specification targets EasyProxy launch without hardcoded proxy or chromium flags", ShortcutTargetsEasyProxyLaunch),
+        ("Steam shortcut specification supports dotnet assembly host fallback", ShortcutSupportsAssemblyHostFallback),
+        ("Steam launch plan isolates Steam from Chromium proxy flags and environment variables", LaunchPlanIsolatesSteamFromChromiumProxy),
+        ("Steam shortcut generation never creates CA or Hosts side effects", ShortcutGenerationHasNoSystemSideEffects),
         ("Steam catalog candidate construction preserves priority and removes duplicates", CatalogCandidateConstructionPreservesPriority),
         ("Steam process start info strips generated Chromium flags and preserves Steam arguments", ProcessStartInfoPreservesSteamArguments)
     ];
 
-    private static void LauncherRendersDedicatedSessionCommand()
+    private static void ShortcutTargetsEasyProxyLaunch()
+    {
+        const string executable = @"C:\EasyProxy Examples\Steam 空格 & !\steam.exe";
+        var spec = ProxyLauncherScriptGenerator.BuildShortcutSpecification(
+            executable,
+            "Steam",
+            @"C:\EasyProxy Examples\EasyProxy.exe",
+            helperAssemblyPath: null,
+            @"C:\Users\me\AppData\Local\EasyProxy\Icons\steam.ico,0",
+            appId: "steam",
+            configPath: null,
+            includeFallbackTarget: false);
+
+        Equal("Steam-Proxy.lnk", spec.ShortcutName, "shared shortcut naming convention");
+        Equal(@"C:\EasyProxy Examples\EasyProxy.exe", spec.TargetPath, "shortcut targets EasyProxy.exe");
+        Equal("launch --app steam", spec.Arguments, "shortcut arguments");
+        DoesNotContain(spec.Arguments, "--proxy-server=");
+        DoesNotContain(spec.Arguments, "socks5://");
+    }
+
+    private static void ShortcutSupportsAssemblyHostFallback()
+    {
+        var spec = ProxyLauncherScriptGenerator.BuildShortcutSpecification(
+            @"C:\EasyProxy Examples\Steam\steam.exe",
+            "Steam",
+            @"C:\Program Files\dotnet\dotnet.exe",
+            @"C:\Easy Proxy Examples\EasyProxy.dll",
+            @"C:\Users\me\AppData\Local\EasyProxy\Icons\steam.ico,0",
+            appId: "steam");
+
+        Equal(@"C:\Program Files\dotnet\dotnet.exe", spec.TargetPath, "dotnet host target");
+        Equal("\"C:\\Easy Proxy Examples\\EasyProxy.dll\" launch --app steam", spec.Arguments, "assembly launch arguments");
+    }
+
+    private static void LaunchPlanIsolatesSteamFromChromiumProxy()
     {
         const string executable = @"C:\EasyProxy Examples\Steam\steam.exe";
         var profile = ProxyEnvironmentProfile.Create("socks5://127.0.0.1:7890");
-        var script = ProxyLauncherScriptGenerator.BuildSteamScript(executable, profile, @"C:\EasyProxy Examples\EasyProxy.exe");
+        var plan = AppProxyLauncher.BuildLaunchPlan(
+            executable,
+            appId: "steam",
+            "Steam",
+            profile,
+            new[] { "-silent" });
 
-        Contains(script, "steam launch --target \"%EASYPROXY_STEAM_TARGET%\" --proxy \"%EASYPROXY_STEAM_PROXY%\"");
-        Contains(script, "set \"EASYPROXY_STEAM_TARGET=" + executable + "\"");
-        Contains(script, "set \"EASYPROXY_STEAM_PROXY=" + profile.Endpoint.ToUriString() + "\"");
-        Contains(script, "cd /d \"%EASYPROXY_STEAM_DIRECTORY%\"");
-        Contains(script, "exit /b %ERRORLEVEL%");
-        DoesNotContain(script, "--proxy-server=");
-        Equal("Steam-Proxy.lnk", ProxyLauncherScriptGenerator.GetShortcutName(executable, "Steam"), "shared shortcut naming convention");
+        Equal(true, plan.IsSteam, "classified as Steam");
+        Equal(0, plan.EnvironmentVariables.Count, "no proxy environment variables injected");
+        EqualArguments(new[] { "-silent" }, plan.Arguments);
     }
 
-    private static void LauncherRendersLiteralMetacharacters()
+    private static void ShortcutGenerationHasNoSystemSideEffects()
     {
-        const string executable = @"C:\EasyProxy Examples\Steam 空格 & ! %PATH% ^ (游戏)\steam.exe";
-        var profile = ProxyEnvironmentProfile.Create("socks5://user:p%25ss!%40x@127.0.0.1:7890");
-        var script = ProxyLauncherScriptGenerator.BuildSteamScript(executable, profile, @"C:\Easy Proxy & Tools\EasyProxy.exe");
+        var tempDirectory = Path.Combine(Path.GetTempPath(), "EasyProxySteamTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDirectory);
+        try
+        {
+            var steamDir = Path.Combine(tempDirectory, "Steam");
+            var outputDir = Path.Combine(tempDirectory, "out");
+            var iconsDir = Path.Combine(tempDirectory, "icons");
+            Directory.CreateDirectory(steamDir);
+            var steamExe = Path.Combine(steamDir, "steam.exe");
+            File.WriteAllBytes(steamExe, Array.Empty<byte>());
 
-        Contains(script, "setlocal EnableExtensions DisableDelayedExpansion");
-        Contains(script, "chcp 65001");
-        Contains(script, "set \"EASYPROXY_STEAM_TARGET=" + executable.Replace("%", "%%", StringComparison.Ordinal) + "\"");
-        Contains(script, "set \"EASYPROXY_STEAM_PROXY=" + profile.Endpoint.ToUriString().Replace("%", "%%", StringComparison.Ordinal) + "\"");
-        Contains(script, "\"%EASYPROXY_STEAM_HELPER%\" steam launch");
-        DoesNotContain(script, "call ");
-        DoesNotContain(script, "start ");
-    }
+            var shortcuts = ProxyLauncherScriptGenerator.CreateScripts(
+                steamExe,
+                "Steam",
+                "socks5://127.0.0.1:7890",
+                outputDir,
+                createShortcuts: true,
+                persistSettings: false,
+                iconsDirectory: iconsDir);
 
-    private static void LauncherRendersAssemblyHelper()
-    {
-        var profile = ProxyEnvironmentProfile.Create("http://127.0.0.1:7890");
-        var script = ProxyLauncherScriptGenerator.BuildSteamScript(
-            @"C:\EasyProxy Examples\Steam\steam.exe", profile,
-            @"C:\Program Files\dotnet\dotnet.exe", @"C:\Easy Proxy Examples\EasyProxy.dll");
-
-        Contains(script, "set \"EASYPROXY_STEAM_HELPER=C:\\Program Files\\dotnet\\dotnet.exe\"");
-        Contains(script, "set \"EASYPROXY_STEAM_ASSEMBLY=C:\\Easy Proxy Examples\\EasyProxy.dll\"");
-        Contains(script, "\"%EASYPROXY_STEAM_HELPER%\" \"%EASYPROXY_STEAM_ASSEMBLY%\" steam launch");
-    }
-
-    private static void HiddenLauncherUsesFixedRelativeCommand()
-    {
-        var script = ProxyLauncherScriptGenerator.BuildSteamHiddenLauncherScript();
-
-        Contains(script, "Set fileSystem = CreateObject(\"Scripting.FileSystemObject\")");
-        Contains(script, "shell.CurrentDirectory = fileSystem.GetParentFolderName(WScript.ScriptFullName)");
-        Contains(script, "exitCode = shell.Run(\".\\SteamProxy.cmd\", 0, True)");
-        Contains(script, "If Err.Number = 0 Then");
-        Contains(script, "MsgBox");
-        Contains(script, "WScript.Quit exitCode");
-        DoesNotContain(script, "scriptPath");
-        DoesNotContain(script, "shell.Run(Chr(34)");
-        DoesNotContain(script, "socks5://");
+            Equal(1, shortcuts.Count, "single Steam shortcut created");
+            Equal("Steam-Proxy.lnk", Path.GetFileName(shortcuts[0]), "Steam shortcut file name");
+            Equal(false, Directory.Exists(Path.Combine(steamDir, "EasyProxy")), "no scripts written inside Steam directory");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
     }
 
     private static void CatalogCandidateConstructionPreservesPriority()
@@ -115,12 +143,6 @@ internal static class SteamLauncherTests
     {
         if (!EqualityComparer<T>.Default.Equals(expected, actual))
             throw new InvalidOperationException($"{label}: expected '{expected}', got '{actual}'");
-    }
-
-    private static void Contains(string text, string expected)
-    {
-        if (!text.Contains(expected, StringComparison.Ordinal))
-            throw new InvalidOperationException($"Expected to find '{expected}'.");
     }
 
     private static void DoesNotContain(string text, string unexpected)

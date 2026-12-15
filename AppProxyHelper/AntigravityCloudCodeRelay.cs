@@ -83,7 +83,7 @@ internal static class AntigravityCloudCodeRelay
             }
             var usesCurrentRuntime = string.Equals(listener.ExecutablePath, runtimePath, StringComparison.OrdinalIgnoreCase);
             var scriptIsCurrent = existing.StartTime.ToUniversalTime() >= File.GetLastWriteTimeUtc(relayScriptPath);
-            if (usesCurrentRuntime && scriptIsCurrent && await IsRelayHealthyAsync(cancellationToken))
+            if (usesCurrentRuntime && scriptIsCurrent && await IsRelayHealthyAsync(httpProxyUri, cancellationToken))
             {
                 logger.Info($"Antigravity CloudCode relay 已在监听: {RelayUrl} ({RuntimeFileName})");
                 return;
@@ -109,7 +109,7 @@ internal static class AntigravityCloudCodeRelay
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("无法启动 Antigravity CloudCode relay。");
 
-        if (!await WaitForRelayHealthyAsync(cancellationToken))
+        if (!await WaitForRelayHealthyAsync(httpProxyUri, cancellationToken))
         {
             throw new InvalidOperationException($"Antigravity CloudCode relay 未能监听 {RelayUrl}。pid={process.Id}");
         }
@@ -195,12 +195,12 @@ internal static class AntigravityCloudCodeRelay
 
     private sealed record RelayListener(int Id, string? ExecutablePath, string? CommandLine, long StartTicks);
 
-    private static async Task<bool> WaitForRelayHealthyAsync(CancellationToken cancellationToken)
+    private static async Task<bool> WaitForRelayHealthyAsync(string? expectedHttpProxyUri, CancellationToken cancellationToken)
     {
         for (var i = 0; i < 20; i++)
         {
             await Task.Delay(250, cancellationToken);
-            if (await IsRelayHealthyAsync(cancellationToken))
+            if (await IsRelayHealthyAsync(expectedHttpProxyUri, cancellationToken))
             {
                 return true;
             }
@@ -209,7 +209,7 @@ internal static class AntigravityCloudCodeRelay
         return false;
     }
 
-    private static async Task<bool> IsRelayHealthyAsync(CancellationToken cancellationToken)
+    private static async Task<bool> IsRelayHealthyAsync(string? expectedHttpProxyUri, CancellationToken cancellationToken)
     {
         try
         {
@@ -224,7 +224,23 @@ internal static class AntigravityCloudCodeRelay
             }
 
             var body = await response.Content.ReadAsStringAsync(cancellationToken);
-            return body.Contains("easyproxy-antigravity-relay", StringComparison.OrdinalIgnoreCase);
+            if (!body.Contains("easyproxy-antigravity-relay", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedHttpProxyUri))
+            {
+                var expectedHash = Convert.ToHexString(
+                    SHA256.HashData(Encoding.UTF8.GetBytes(expectedHttpProxyUri.Trim()))).ToLowerInvariant();
+                if (!response.Headers.TryGetValues("x-easyproxy-proxy-sha256", out var values)
+                    || !values.Any(value => string.Equals(value.Trim(), expectedHash, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
         catch
         {
@@ -345,7 +361,9 @@ internal static class AntigravityCloudCodeRelay
         const listenHost = process.env.RELAY_HOST || "127.0.0.1";
         const listenPort = Number(process.env.RELAY_PORT || "18990");
         const defaultUpstream = process.env.CLOUDCODE_UPSTREAM || "https://daily-cloudcode-pa.googleapis.com";
-        const proxy = new URL(process.env.EASYPROXY_HTTP_PROXY || "http://127.0.0.1:7890");
+        const rawProxyEnv = (process.env.EASYPROXY_HTTP_PROXY || "http://127.0.0.1:7890").trim();
+        const proxy = new URL(rawProxyEnv);
+        const proxySha256 = crypto.createHash("sha256").update(rawProxyEnv).digest("hex");
         const logPath = process.env.RELAY_LOG || path.join(__dirname, "Antigravity CloudCode Relay.log");
         const onboardCache = new Map();
         let nextRequestId = 1;
@@ -695,7 +713,10 @@ internal static class AntigravityCloudCodeRelay
 
         const server = http.createServer((clientReq, clientRes) => {
           if ((clientReq.url || "") === "/__easyproxy/health") {
-            clientRes.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+            clientRes.writeHead(200, {
+              "content-type": "text/plain; charset=utf-8",
+              "x-easyproxy-proxy-sha256": proxySha256
+            });
             clientRes.end("easyproxy-antigravity-relay\n");
             return;
           }

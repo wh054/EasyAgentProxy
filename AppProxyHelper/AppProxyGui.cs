@@ -566,7 +566,7 @@ internal sealed class AppProxyGuiForm : Form
 
         table.Controls.Add(checkTable, 0, 0);
 
-        ConfigureButton(_createScriptsButton, "一键生成代理启动脚本");
+        ConfigureButton(_createScriptsButton, "一键生成代理快捷方式");
         _createScriptsButton.Click += (_, _) => CreateLauncherScripts();
         table.Controls.Add(_createScriptsButton, 0, 1);
 
@@ -762,7 +762,10 @@ internal sealed class AppProxyGuiForm : Form
 
         try
         {
-            ConfigLoader.Save(_configPathText.Text, Collect());
+            var config = Collect();
+            var fullConfigPath = Path.GetFullPath(_configPathText.Text);
+            ConfigLoader.Save(fullConfigPath, config);
+            LauncherProfileStore.Save(config.ProxyUri, config.NoProxy, fullConfigPath);
             if (showSuccess)
             {
                 SetStatus("配置已保存。");
@@ -1062,6 +1065,9 @@ internal sealed class AppProxyGuiForm : Form
             var proxyUri = string.IsNullOrWhiteSpace(_proxyUriText.Text)
                 ? new AppProxyConfig().ProxyUri
                 : _proxyUriText.Text.Trim();
+            var fullConfigPath = string.IsNullOrWhiteSpace(_configPathText.Text)
+                ? null
+                : Path.GetFullPath(_configPathText.Text);
             var scripts = new List<string>();
 
             var checkBoxes = new[] { _chatGptCheck, _cursorCheck, _claudeCheck, _cindyCheck, _antigravityCheck, _antigravityIdeCheck, _steamCheck };
@@ -1072,7 +1078,8 @@ internal sealed class AppProxyGuiForm : Form
                     scripts.AddRange(ProxyLauncherScriptGenerator.CreateScripts(
                         app.ExecutablePath,
                         app.Name,
-                        proxyUri));
+                        proxyUri,
+                        configPath: fullConfigPath));
                 }
             }
 
@@ -1080,25 +1087,25 @@ internal sealed class AppProxyGuiForm : Form
             {
                 MessageBox.Show(
                     this,
-                    "请至少勾选一个已检测到的应用来生成代理启动脚本。",
-                    "生成脚本",
+                    "请至少勾选一个已检测到的应用来生成代理快捷方式。",
+                    "生成快捷方式",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
                 return;
             }
 
-            SetStatus($"已生成 {scripts.Count} 个代理启动脚本。");
+            SetStatus($"已生成 {scripts.Count} 个代理快捷方式。");
             MessageBox.Show(
                 this,
-                "已生成代理启动脚本:\r\n\r\n" + string.Join("\r\n", scripts),
+                "已生成代理快捷方式（应用更新或修改代理地址后无需重新生成）:\r\n\r\n" + string.Join("\r\n", scripts),
                 "生成脚本",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, "生成脚本失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            SetStatus("生成脚本失败。");
+            MessageBox.Show(this, ex.Message, "生成快捷方式失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            SetStatus("生成快捷方式失败。");
         }
     }
 

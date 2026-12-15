@@ -38,6 +38,15 @@ public sealed class AppLogger : IDisposable
         return new AppLogger(logFile, minimumLevel);
     }
 
+    internal static AppLogger CreateForLaunch(string logDirectory)
+    {
+        Directory.CreateDirectory(logDirectory);
+        var logFile = Path.Combine(
+            logDirectory,
+            $"launcher-{DateTimeOffset.Now:yyyyMMdd-HHmmss-fff}-{Environment.ProcessId}.log");
+        return new AppLogger(logFile, LogLevel.Information);
+    }
+
     public void Debug(string message) => Write(LogLevel.Debug, message);
 
     public void Info(string message) => Write(LogLevel.Information, message);

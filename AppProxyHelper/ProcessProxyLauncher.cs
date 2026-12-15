@@ -45,7 +45,10 @@ public sealed class ProcessProxyLauncher
                 _logger.Info, cancellationToken);
         }
 
-        var startInfo = new ProcessStartInfo(targetPath)
+        var packagedAliasPath = AppProxyLauncher.TryResolvePackagedExecutionAliasPath(targetPath);
+        var launchExecutablePath = packagedAliasPath ?? targetPath;
+
+        var startInfo = new ProcessStartInfo(launchExecutablePath)
         {
             UseShellExecute = false,
             RedirectStandardOutput = _config.CaptureChildOutput,
@@ -74,7 +77,7 @@ public sealed class ProcessProxyLauncher
         ProxyEnvironmentProfile? profile = null;
         if (_config.InjectProxyEnvironment)
         {
-            profile = InjectProxyEnvironment(startInfo);
+            profile = InjectProxyEnvironment(startInfo, targetPath);
         }
 
         if (profile is not null && AntigravityCloudCodeRelay.IsAntigravityExecutable(targetPath))
@@ -96,12 +99,33 @@ public sealed class ProcessProxyLauncher
             EnableRaisingEvents = true
         };
 
-        _logger.Info($"启动目标程序: {targetPath}");
         _logger.Info($"工作目录: {startInfo.WorkingDirectory}");
         _logger.Debug($"参数数量: {startInfo.ArgumentList.Count}");
-        WarnIfLaunchingPackagedAppDirectly(targetPath);
 
-        if (!process.Start())
+        var started = false;
+        if (!string.IsNullOrWhiteSpace(packagedAliasPath))
+        {
+            _logger.Info($"启动目标程序 (MSIX 应用执行别名): {packagedAliasPath} -> {targetPath}");
+            try
+            {
+                started = process.Start();
+            }
+            catch (Exception aliasError)
+            {
+                _logger.Warn($"通过 MSIX 应用执行别名启动失败，将回退至直接启动: {aliasError.Message}");
+                startInfo.FileName = targetPath;
+            }
+        }
+
+        if (!started)
+        {
+            startInfo.FileName = targetPath;
+            _logger.Info($"启动目标程序: {targetPath}");
+            WarnIfLaunchingPackagedAppDirectly(targetPath);
+            started = process.Start();
+        }
+
+        if (!started)
         {
             _logger.Error("目标程序启动失败，Process.Start 返回 false。");
             return 1;
@@ -138,7 +162,7 @@ public sealed class ProcessProxyLauncher
         return process.ExitCode;
     }
 
-    private ProxyEnvironmentProfile InjectProxyEnvironment(ProcessStartInfo startInfo)
+    private ProxyEnvironmentProfile InjectProxyEnvironment(ProcessStartInfo startInfo, string targetExecutablePath)
     {
         var profile = ProxyEnvironmentProfile.Create(_config.ProxyUri, _config.NoProxy);
         var noProxy = profile.NoProxyValue;
@@ -148,14 +172,20 @@ public sealed class ProcessProxyLauncher
             SetEnvironment(startInfo, variable.Key, variable.Value);
         }
 
-        var antigravityRelayUrl = AntigravityCloudCodeRelay.UsesCloudCodeRelay(startInfo.FileName)
+        var kind = AppProxyLauncher.ClassifyApp(targetExecutablePath, appId: null, displayName: string.Empty);
+        if (kind is TargetAppKind.Cursor or TargetAppKind.ChatGpt)
+        {
+            SetEnvironment(startInfo, "NODE_USE_ENV_PROXY", "1");
+        }
+
+        var antigravityRelayUrl = AntigravityCloudCodeRelay.UsesCloudCodeRelay(targetExecutablePath)
             ? AntigravityCloudCodeRelay.RelayUrl
             : null;
-        var antigravityIdeLanguageServerPath = AntigravityCloudCodeRelay.IsAntigravityIdeExecutable(startInfo.FileName)
-            ? AntigravityLanguageServerShim.InstallForAntigravityIde(startInfo.FileName)
+        var antigravityIdeLanguageServerPath = AntigravityCloudCodeRelay.IsAntigravityIdeExecutable(targetExecutablePath)
+            ? AntigravityLanguageServerShim.InstallForAntigravityIde(targetExecutablePath)
             : null;
         foreach (var settingsPath in KnownEditorProxySettings.WriteForExecutable(
-            startInfo.FileName,
+            targetExecutablePath,
             profile.HttpProxyUri,
             antigravityRelayUrl,
             antigravityIdeLanguageServerPath))
@@ -202,18 +232,18 @@ public sealed class ProcessProxyLauncher
         }
     }
 
-    private static string ResolveAccessibleWorkingDirectory(
+    internal static string ResolveAccessibleWorkingDirectory(
         string workingDirectory,
         string targetPath,
         string baseDirectory,
-        AppLogger logger)
+        AppLogger? logger = null)
     {
         if (IsDirectoryAccessible(workingDirectory))
         {
             return workingDirectory;
         }
 
-        logger.Warn($"工作目录不可访问: {workingDirectory}");
+        logger?.Warn($"工作目录不可访问: {workingDirectory}");
 
         // Fallback 1: target executable's own directory.
         var targetDirectory = Path.GetDirectoryName(targetPath);
@@ -221,7 +251,7 @@ public sealed class ProcessProxyLauncher
             && !string.Equals(targetDirectory, workingDirectory, StringComparison.OrdinalIgnoreCase)
             && IsDirectoryAccessible(targetDirectory))
         {
-            logger.Info($"已回退工作目录至目标程序所在目录: {targetDirectory}");
+            logger?.Info($"已回退工作目录至目标程序所在目录: {targetDirectory}");
             return targetDirectory;
         }
 
@@ -230,7 +260,7 @@ public sealed class ProcessProxyLauncher
             && !string.Equals(baseDirectory, workingDirectory, StringComparison.OrdinalIgnoreCase)
             && IsDirectoryAccessible(baseDirectory))
         {
-            logger.Info($"已回退工作目录至配置目录: {baseDirectory}");
+            logger?.Info($"已回退工作目录至配置目录: {baseDirectory}");
             return baseDirectory;
         }
 
@@ -238,13 +268,13 @@ public sealed class ProcessProxyLauncher
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrWhiteSpace(userProfile) && IsDirectoryAccessible(userProfile))
         {
-            logger.Info($"已回退工作目录至用户目录: {userProfile}");
+            logger?.Info($"已回退工作目录至用户目录: {userProfile}");
             return userProfile;
         }
 
         // Last resort: current directory.
         var currentDirectory = Directory.GetCurrentDirectory();
-        logger.Info($"已回退工作目录至当前目录: {currentDirectory}");
+        logger?.Info($"已回退工作目录至当前目录: {currentDirectory}");
         return currentDirectory;
     }
 

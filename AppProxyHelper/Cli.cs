@@ -18,6 +18,7 @@ public static class Cli
                 "init" => InitializeConfig(args),
                 "check" => await CheckAsync(args),
                 "run" => await RunTargetAsync(args),
+                "launch" => await AppProxyLauncher.RunCliAsync(args[1..]),
                 "scripts" => CreateLauncherScripts(args),
                 "steam" => await SteamProxyCli.RunAsync(args[1..]),
                 _ => UnknownCommand(command)
@@ -121,7 +122,8 @@ public static class Cli
         {
             scripts.AddRange(ProxyLauncherScriptGenerator.CreateScriptsForInstalledApps(
                 proxyUri,
-                outputDirectory));
+                outputDirectory,
+                configPath));
         }
         else
         {
@@ -131,7 +133,9 @@ public static class Cli
                 app.ExecutablePath,
                 app.Name,
                 proxyUri,
-                outputDirectory));
+                outputDirectory,
+                createShortcuts: true,
+                configPath: configPath));
         }
 
         var targetPath = GetOptionValue(args, "--target") ?? config?.TargetPath;
@@ -147,7 +151,9 @@ public static class Cli
                     fullTargetPath,
                     displayName,
                     proxyUri,
-                    outputDirectory));
+                    outputDirectory,
+                    createShortcuts: true,
+                    configPath: configPath));
             }
         }
 
@@ -156,7 +162,7 @@ public static class Cli
             throw new CommandLineException("没有找到 ChatGPT、Cursor、Claude、Cindy、Antigravity 或 Steam。也可以用 --target 指定 exe。");
         }
 
-        Console.WriteLine("已生成代理启动脚本:");
+        Console.WriteLine("已生成代理快捷方式:");
         foreach (var script in scripts)
         {
             Console.WriteLine($"  {script}");
@@ -221,6 +227,7 @@ public static class Cli
               EasyProxy init [--config app-proxy.json]
               EasyProxy check --config app-proxy.json
               EasyProxy run --config app-proxy.json
+              EasyProxy launch --app <id> | --target <exe> [--proxy URI] [--config app-proxy.json]
               EasyProxy scripts [--config app-proxy.json] [--app all|chatgpt|cursor|claude|cindy|antigravity|antigravity-ide|steam] [--out DIR]
               EasyProxy ui [--config app-proxy.json]
               EasyProxy steam start [--proxy URI | --direct]
