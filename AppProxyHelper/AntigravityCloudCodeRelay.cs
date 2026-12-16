@@ -351,6 +351,7 @@ internal static class AntigravityCloudCodeRelay
 
     public const string ScriptContent = """
         const http = require("http");
+        const http2 = require("http2");
         const https = require("https");
         const crypto = require("crypto");
         const fs = require("fs");
@@ -369,6 +370,8 @@ internal static class AntigravityCloudCodeRelay
         let nextRequestId = 1;
         const DEFAULT_UPSTREAM_TIMEOUT_MS = readTimeoutMs("EASYPROXY_UPSTREAM_TIMEOUT_MS", 25000);
         const STREAM_UPSTREAM_TIMEOUT_MS = readTimeoutMs("EASYPROXY_STREAM_TIMEOUT_MS", 0);
+        const STREAM_HTTP2 = process.env.EASYPROXY_STREAM_HTTP2 !== "0";
+        const PING_IDLE_MS = 8000;
         const CONNECT_TIMEOUT_MS = readTimeoutMs("EASYPROXY_CONNECT_TIMEOUT_MS", 10000);
         const RETRY_ATTEMPTS = Math.max(1, readTimeoutMs("EASYPROXY_RETRY_ATTEMPTS", 3));
         const RETRY_BASE_DELAY_MS = readTimeoutMs("EASYPROXY_RETRY_BASE_DELAY_MS", 250);
@@ -429,6 +432,7 @@ internal static class AntigravityCloudCodeRelay
           const headers = { ...clientHeaders, host: upstream.hostname };
           for (const name of [
             "connection",
+            "http2-settings",
             "expect",
             "keep-alive",
             "proxy-authenticate",
@@ -506,7 +510,7 @@ internal static class AntigravityCloudCodeRelay
         }
 
         function isIdempotentOrGenerative(routePath) {
-          // Only replay known read/generation RPCs before any response headers.
+          // Only replay known read/generation RPCs before downstream output.
           // A lost generation response can still consume quota on the server.
           const pathname = String(routePath || "").split("?", 1)[0];
           return /^\/v1internal:(streamGenerateContent|generateContent|loadCodeAssist|loadCodebaseContext|fetchUserInfo|listExperiments|retrieveUserQuotaSummary|fetchAvailableModels|fetchAdminControls)$/.test(pathname)
@@ -521,7 +525,7 @@ internal static class AntigravityCloudCodeRelay
             || message.includes("tls handshake")
             || message.includes("connect timed out");
           if (connectionSetupFailure) return true;
-          const isNetworkFailure = Boolean(error && ["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EPIPE"].includes(error.code))
+          const isNetworkFailure = Boolean(error && ["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EPIPE", "ERR_HTTP2_STREAM_CANCEL"].includes(error.code))
             || message.includes("socket hang up")
             || message.includes("network socket disconnected");
           if (!isNetworkFailure) return false;
@@ -538,6 +542,7 @@ internal static class AntigravityCloudCodeRelay
           let size = 0;
           let ended = false;
           let activeRequest = null;
+          let streamStats = () => "";
           let retryTimer = null;
           clientReq.on("data", (chunk) => {
             size += chunk.length;
@@ -560,30 +565,47 @@ internal static class AntigravityCloudCodeRelay
               const attemptUpstream = candidates[candidateIndex];
               const attemptHeaders = { ...headers, host: attemptUpstream.hostname, "content-length": String(body.length) };
               let requestCommitted = false;
-              let responseStarted = false;
-              const upstreamReq = https.request({
-                protocol: "https:",
-                hostname: attemptUpstream.hostname,
-                port: 443,
-                method: clientReq.method,
-                path: route.path,
-                headers: attemptHeaders,
-                createConnection: (_options, callback) => createProxiedTlsConnection(attemptUpstream, callback),
-              }, (upstreamRes) => {
-                responseStarted = true;
-                ended = true;
-                const statusCode = upstreamRes.statusCode || 502;
-                const responseHeaders = sanitizeStreamingResponseHeaders(upstreamRes.headers);
+              let settled = false;
+              let statusCode = 0;
+              let bytes = 0;
+              let lastDataAt = 0;
+              let timeoutError = null;
+              const streaming = clientReq.method === "POST" && isIdempotentOrGenerative(route.path)
+                && route.path.split("?", 1)[0].endsWith(":streamGenerateContent");
+              let protocol = "http/1.1";
+              let pingAcks = 0;
+              let pingTimer;
+              streamStats = () => `attempt=${attemptIndex + 1} status=${statusCode} bytes=${bytes} lastDataAt=${lastDataAt ? new Date(lastDataAt).toISOString() : "none"} idleMs=${lastDataAt ? Date.now() - lastDataAt : "na"} elapsedMs=${Date.now() - startedAt} protocol=${protocol} pingAcks=${pingAcks}`;
+
+              function receive(upstreamRes, status, headers) {
+                if (settled || ended || clientRes.destroyed) return upstreamRes.destroy();
+                statusCode = status || 502;
+                const responseHeaders = sanitizeStreamingResponseHeaders(headers);
                 const responseChunks = authKey ? [] : null;
-                log(`[${requestId}] <- ${statusCode} ${Date.now() - startedAt}ms upstream=${attemptUpstream.hostname} attempt=${attemptIndex + 1}`);
-                if (!clientRes.headersSent && !clientRes.destroyed) {
-                  clientRes.writeHead(statusCode, responseHeaders);
+                log(`[${requestId}] <- ${statusCode} ${Date.now() - startedAt}ms upstream=${attemptUpstream.hostname} attempt=${attemptIndex + 1} protocol=${protocol} pingAcks=${pingAcks}`);
+                function sendHeaders() {
+                  if (!clientRes.headersSent) clientRes.writeHead(statusCode, responseHeaders);
                 }
+                if (!streaming || statusCode !== 200) sendHeaders();
                 upstreamRes.on("data", (chunk) => {
+                  if (settled || ended || clientRes.destroyed || !chunk.length) return;
+                  bytes += chunk.length;
+                  lastDataAt = Date.now();
+                  pingTimer?.refresh();
+                  sendHeaders();
                   if (responseChunks) responseChunks.push(chunk);
                   if (!clientRes.destroyed && !clientRes.writableEnded) clientRes.write(chunk);
                 });
                 upstreamRes.on("end", () => {
+                  if (settled || ended || clientRes.destroyed) return;
+                  // Node can report end with rstCode=0 on tunnel EOF after it
+                  // already detached a still-incomplete stream from its session.
+                  if (upstreamRes.aborted || upstreamRes.rstCode || (protocol === "h2" && !upstreamRes.session)) {
+                    return prematureClose();
+                  }
+                  settled = ended = true;
+                  sendHeaders();
+                  if (streaming) log(`[${requestId}] stream complete ${streamStats()}`);
                   if (responseChunks && statusCode >= 200 && statusCode < 300) {
                     const responseBody = Buffer.concat(responseChunks);
                     onboardCache.set(authKey, {
@@ -594,24 +616,95 @@ internal static class AntigravityCloudCodeRelay
                   }
                   if (!clientRes.destroyed && !clientRes.writableEnded) clientRes.end();
                 });
-                upstreamRes.on("error", (error) => {
-                  log(`[${requestId}] !! response ${Date.now() - startedAt}ms ${error.message}`);
-                  if (!clientRes.destroyed && !clientRes.writableEnded) clientRes.destroy(error);
-                });
-              });
-              activeRequest = upstreamReq;
-              upstreamReq.once("finish", () => { requestCommitted = true; });
-              const upstreamTimeoutMs = getUpstreamTimeoutMs(route.path);
-              if (upstreamTimeoutMs > 0) {
-                upstreamReq.setTimeout(upstreamTimeoutMs, () => {
-                  const error = new Error(`upstream request timed out after ${upstreamTimeoutMs}ms`);
-                  error.code = "ETIMEDOUT";
-                  upstreamReq.destroy(error);
-                });
+                if (protocol !== "h2") {
+                  upstreamRes.on("error", failAttempt);
+                  upstreamRes.once("close", () => {
+                    if (!upstreamRes.readableEnded) prematureClose();
+                  });
+                }
               }
-              upstreamReq.on("error", (error) => {
-                if (ended || responseStarted) return;
-                const retryable = isSafeToRetry(error, requestCommitted, clientReq.method, route.path);
+
+              function prematureClose() {
+                failAttempt(Object.assign(new Error("premature response close"), { code: "ECONNRESET" }));
+              }
+
+              function send(req) {
+                activeRequest = req;
+                req.once("finish", () => { requestCommitted = true; });
+                req.on("error", failAttempt);
+                const timeout = getUpstreamTimeoutMs(route.path);
+                if (timeout > 0) {
+                  req.setTimeout(timeout, () => {
+                    timeoutError = Object.assign(new Error(`upstream request timed out after ${timeout}ms`), { code: "ETIMEDOUT" });
+                    req.destroy(timeoutError);
+                  });
+                }
+                req.end(body);
+              }
+
+              function sendHttp1(socket) {
+                protocol = "http/1.1";
+                send(https.request({
+                  protocol: "https:",
+                  hostname: attemptUpstream.hostname,
+                  port: 443,
+                  method: clientReq.method,
+                  path: route.path,
+                  headers: attemptHeaders,
+                  createConnection: (_options, callback) => {
+                    if (socket) return socket;
+                    createProxiedTlsConnection(attemptUpstream, callback);
+                  },
+                }, res => receive(res, res.statusCode, res.headers)));
+              }
+
+              function sendHttp2(socket) {
+                protocol = "h2";
+                const session = http2.connect(attemptUpstream.origin, {
+                  createConnection: () => socket, settings: { enablePush: false },
+                });
+                session.on("error", failAttempt);
+                const { host, ...fields } = attemptHeaders;
+                let req;
+                try {
+                  req = session.request({ ...fields, ":authority": host, ":method": clientReq.method, ":path": route.path });
+                } catch (error) {
+                  session.destroy();
+                  return failAttempt(error);
+                }
+                // TCP keepalive ends at the local CONNECT proxy. HTTP/2 PING traverses
+                // the encrypted tunnel without injecting any bytes into the SSE body.
+                let pending = false;
+                pingTimer = setInterval(() => {
+                  if (pending || ended || settled || session.closed || session.destroyed || req.destroyed) return;
+                  pending = session.ping(error => {
+                    pending = false;
+                    if (!error) pingAcks++;
+                  });
+                }, PING_IDLE_MS);
+                req.once("response", ({ ":status": status, ...headers }) => receive(req, status, headers));
+                req.once("aborted", prematureClose);
+                req.once("close", () => {
+                  clearInterval(pingTimer);
+                  session.destroy();
+                  if (!settled && !ended) prematureClose();
+                });
+                send(req);
+              }
+
+              function failAttempt(error) {
+                if (ended || settled || clientRes.destroyed) return;
+                settled = true;
+                error = timeoutError || error;
+                const reason = timeoutError ? "relay-timeout" : "upstream-error";
+                log(`[${requestId}] !! ${reason} ${streamStats()} code=${error.code || "unknown"} error=${error.message}`);
+                if (clientRes.headersSent || bytes > 0) {
+                  ended = true;
+                  clientRes.destroy(error);
+                  return;
+                }
+                const retryable = (!statusCode || (streaming && statusCode === 200))
+                  && isSafeToRetry(error, requestCommitted, clientReq.method, route.path);
                 if (retryable && attemptIndex + 1 < RETRY_ATTEMPTS) {
                   attemptIndex++;
                   const delay = retryDelay(attemptIndex);
@@ -629,8 +722,21 @@ internal static class AntigravityCloudCodeRelay
                 ended = true;
                 log(`[${requestId}] !! ${Date.now() - startedAt}ms ${error.message}`);
                 writeRelayError(clientRes, error.message);
-              });
-              upstreamReq.end(body);
+              }
+              if (!streaming || !STREAM_HTTP2) return sendHttp1();
+              protocol = "negotiating";
+              activeRequest = createProxiedTlsConnection(attemptUpstream, (error, socket) => {
+                if (error) return failAttempt(error);
+                if (ended || clientRes.destroyed) return socket.destroy();
+                activeRequest = socket;
+                socket.once("error", failAttempt);
+                socket.once("secureConnect", () => {
+                  if (ended || settled || clientRes.destroyed) return socket.destroy();
+                  socket.off("error", failAttempt);
+                  if (socket.alpnProtocol === "h2") sendHttp2(socket);
+                  else sendHttp1(socket);
+                });
+              }, ["h2", "http/1.1"]);
             }
 
             attempt();
@@ -650,14 +756,15 @@ internal static class AntigravityCloudCodeRelay
           });
           clientRes.on("close", () => {
             clearTimeout(retryTimer);
-            if (!clientRes.writableEnded) {
+            if (!ended && !clientRes.writableEnded) {
               ended = true;
+              log(`[${requestId}] xx client-closed ${streamStats()}`);
               if (activeRequest) activeRequest.destroy(new Error("client closed"));
             }
           });
         }
 
-        function createProxiedTlsConnection(upstream, callback) {
+        function createProxiedTlsConnection(upstream, callback, protocols = ["http/1.1"]) {
           const socket = net.connect(Number(proxy.port || 80), proxy.hostname);
           socket.setKeepAlive(true, 10000);
           socket.setNoDelay(true);
@@ -697,7 +804,7 @@ internal static class AntigravityCloudCodeRelay
             }
             const rest = buffer.subarray(headerEnd + 4);
             if (rest.length) socket.unshift(rest);
-            const tlsSocket = tls.connect({ socket, servername: upstream.hostname, ALPNProtocols: ["http/1.1"] });
+            const tlsSocket = tls.connect({ socket, servername: upstream.hostname, ALPNProtocols: protocols });
             tlsSocket.setKeepAlive(true, 10000);
             tlsSocket.setNoDelay(true);
             tlsSocket.setTimeout(CONNECT_TIMEOUT_MS, () => {
@@ -709,6 +816,10 @@ internal static class AntigravityCloudCodeRelay
             finish(null, tlsSocket);
           });
           socket.once("error", onSocketError);
+          socket.once("close", () => {
+            if (!completed) finish(Object.assign(new Error("Proxy CONNECT closed"), { code: "ECONNRESET" }));
+          });
+          return socket;
         }
 
         const server = http.createServer((clientReq, clientRes) => {

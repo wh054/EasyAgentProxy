@@ -81,27 +81,34 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
-Function RequireAppClosed
+!macro RequireAppClosed PREFIX
+Function ${PREFIX}RequireAppClosed
   Push $0
   Push $1
-
   AppCloseRetry:
-  ClearErrors
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "if (Get-Process -Name ${APP_PROCESS} -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"'
+  ; Only 10 means an application instance is still running. PowerShell
+  ; parser errors normally return 1 and must not look like an open app.
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { Get-CimInstance Win32_Process -Filter \"Name='${APP_EXE}'\" -ErrorAction Stop | Where-Object { $$_.CommandLine -match '^(?:\x22[^\x22]+\x22|\S+)\s+watch-chatgpt(?:\s|$$)' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 300; if (Get-Process -Name ${APP_PROCESS} -ErrorAction SilentlyContinue) { exit 10 }; exit 0 } catch { exit 2 }"`
   Pop $0
   Pop $1
-  ${If} $0 == 1
-    IfSilent AppCloseSilent
-    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "EasyProxy is still running. Please close EasyProxy, then click Retry to continue installation. Click Cancel to exit setup." IDRETRY AppCloseRetry
-    Abort
-    AppCloseSilent:
-      DetailPrint "EasyProxy is still running. Close EasyProxy before continuing."
-      Abort
+  ${If} $0 == 10
+    StrCpy $1 "EasyProxy is still running. Close EasyProxy and click Retry."
+  ${ElseIf} $0 != 0
+    StrCpy $1 "Unable to check EasyProxy processes (code $0). Check Windows PowerShell and WMI, then retry."
   ${EndIf}
-
+  ${If} $0 != 0
+    DetailPrint "$1"
+    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$1" /SD IDCANCEL IDRETRY AppCloseRetry
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
   Pop $1
   Pop $0
 FunctionEnd
+!macroend
+
+!insertmacro RequireAppClosed ""
+!insertmacro RequireAppClosed "un."
 
 Function un.EnsureAdmin
   SetRegView 64
@@ -121,28 +128,6 @@ FunctionEnd
 
 Function un.onInit
   Call un.EnsureAdmin
-FunctionEnd
-
-Function un.RequireAppClosed
-  Push $0
-  Push $1
-
-  un.AppCloseRetry:
-  ClearErrors
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "if (Get-Process -Name ${APP_PROCESS} -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"'
-  Pop $0
-  Pop $1
-  ${If} $0 == 1
-    IfSilent un.AppCloseSilent
-    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "EasyProxy is still running. Please close EasyProxy, then click Retry to continue uninstalling. Click Cancel to exit uninstall." IDRETRY un.AppCloseRetry
-    Abort
-    un.AppCloseSilent:
-      DetailPrint "EasyProxy is still running. Close EasyProxy before continuing."
-      Abort
-  ${EndIf}
-
-  Pop $1
-  Pop $0
 FunctionEnd
 
 Section "" SecMain

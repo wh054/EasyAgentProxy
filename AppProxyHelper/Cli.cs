@@ -19,6 +19,7 @@ public static class Cli
                 "check" => await CheckAsync(args),
                 "run" => await RunTargetAsync(args),
                 "launch" => await AppProxyLauncher.RunCliAsync(args[1..]),
+                "watch-chatgpt" => await ChatGptUpdateRestartWatcher.RunCliAsync(args[1..]),
                 "scripts" => CreateLauncherScripts(args),
                 "steam" => await SteamProxyCli.RunAsync(args[1..]),
                 _ => UnknownCommand(command)

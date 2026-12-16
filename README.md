@@ -114,6 +114,9 @@ Antigravity / Antigravity IDE
 - 两个应用可以复用同一个健康 relay，脚本与日志位于 `%LOCALAPPDATA%\EasyProxy\AntigravityRelay`。
 - 运行依赖本机 Node.js；缺失时会尝试通过 `winget` 安装 Node.js LTS。没有 `winget` 时需手动安装。
 - relay 使用从 Node.js 复制的专用运行程序 `EasyProxyRelayHost.exe`，运行目录按 Node.js 文件哈希区分。
+- 流式生成请求通过现有代理隧道优先协商 HTTP/2。等待响应或数据暂停期间，每 8 秒发送一个 HTTP/2 PING 保活，收到正文后重新计时。PING 不写入模型输出。查看日志中的 `protocol=h2` 和 `pingAcks` 可确认协议和保活应答次数。上游只支持 HTTP/1.1 时仍可转发，但没有 HTTP/2 保活。若需排查兼容性，可在启动 relay 前设置 `EASYPROXY_STREAM_HTTP2=0`。
+- 对已识别的 `streamGenerateContent` POST，收到上游 200 后等到首个非空数据块再发送响应头。首字节前连接重置可重试，与响应头前的重试共用默认 3 次尝试。上游仍可能对中断的请求计费。已输出任何数据后不会重放。
+- 断流日志按请求编号记录 `upstream-error`、`relay-timeout` 或 `client-closed`，以及每次尝试的响应字节数、最后收包时间（UTC）、空闲时长和错误码。上游错误只能说明 Relay 观察到的连接方向，不能直接判定哪个代理节点断开。
 - Antigravity 会备份原始 language server 并安装 shim；Antigravity IDE 使用 `.easyproxy-pristine.exe` / `.easyproxy-patched.exe` 旁路副本，通过设置指向 patched 副本。
 - 应用升级后如适配被覆盖，重新生成代理入口。
 

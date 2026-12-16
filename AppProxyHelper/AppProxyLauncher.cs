@@ -39,6 +39,8 @@ internal sealed record AppLaunchPlan(
     bool RunOptionalDbHubHook,
     bool EnsureCoworkVmService,
     bool RestartUnproxiedCindyInstance,
+    bool RestartUnproxiedChatGptInstance,
+    bool WatchChatGptUpdateRestart,
     bool RequiresCloudCodeRelay,
     bool RequiresAntigravityShim,
     bool RequiresAntigravityIdePatch,
@@ -65,6 +67,7 @@ internal static class AppProxyLauncher
         string? explicitProxyUri = null;
         string? explicitConfigPath = null;
         var noPopup = false;
+        var noWatch = false;
         var extraArguments = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -100,6 +103,10 @@ internal static class AppProxyLauncher
             {
                 noPopup = true;
             }
+            else if (arg.Equals("--no-watch", StringComparison.OrdinalIgnoreCase))
+            {
+                noWatch = true;
+            }
             else
             {
                 extraArguments.Add(arg);
@@ -126,7 +133,10 @@ internal static class AppProxyLauncher
                 noProxy,
                 extraArguments,
                 logger,
-                CancellationToken.None);
+                CancellationToken.None,
+                spawnWatcher: !noWatch,
+                explicitProxyUri: explicitProxyUri,
+                explicitConfigPath: explicitConfigPath);
         }
         catch (Exception ex)
         {
@@ -149,7 +159,38 @@ internal static class AppProxyLauncher
         string[]? noProxy,
         IReadOnlyList<string>? extraArguments,
         AppLogger logger,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool spawnWatcher = true,
+        string? explicitProxyUri = null,
+        string? explicitConfigPath = null)
+    {
+        var (exitCode, _) = await LaunchWithResultAsync(
+            executablePath,
+            appId,
+            displayName,
+            proxyUri,
+            noProxy,
+            extraArguments,
+            logger,
+            cancellationToken,
+            spawnWatcher,
+            explicitProxyUri,
+            explicitConfigPath);
+        return exitCode;
+    }
+
+    internal static async Task<(int ExitCode, int? LaunchedProcessId)> LaunchWithResultAsync(
+        string executablePath,
+        string? appId,
+        string displayName,
+        string proxyUri,
+        string[]? noProxy,
+        IReadOnlyList<string>? extraArguments,
+        AppLogger logger,
+        CancellationToken cancellationToken,
+        bool spawnWatcher = true,
+        string? explicitProxyUri = null,
+        string? explicitConfigPath = null)
     {
         var fullExecutablePath = Path.GetFullPath(executablePath);
         if (!File.Exists(fullExecutablePath))
@@ -177,13 +218,14 @@ internal static class AppProxyLauncher
         if (plan.IsSteam)
         {
             SteamProxyCli.ValidateProxyUri(proxyUri);
-            return await SteamApplicationLauncher.LaunchAsync(
+            var steamExitCode = await SteamApplicationLauncher.LaunchAsync(
                 fullExecutablePath,
                 profile.Endpoint.ToUriString(),
                 extraArguments,
                 workingDirectory: null,
                 logger.Info,
                 cancellationToken);
+            return (steamExitCode, null);
         }
 
         string? antigravityIdeLanguageServerPath = null;
@@ -230,6 +272,11 @@ internal static class AppProxyLauncher
             RestartUnproxiedCindyProcesses(logger);
         }
 
+        if (plan.RestartUnproxiedChatGptInstance)
+        {
+            ChatGptUpdateRestartWatcher.RestartUnproxiedChatGptProcesses(logger);
+        }
+
         if (plan.RequiresCloudCodeRelay)
         {
             await AntigravityCloudCodeRelay.EnsureStartedAsync(
@@ -238,8 +285,18 @@ internal static class AppProxyLauncher
                 cancellationToken);
         }
 
-        LaunchTargetProcess(plan, logger);
-        return 0;
+        var launchedPid = LaunchTargetProcess(plan, logger);
+        if (spawnWatcher && plan.WatchChatGptUpdateRestart)
+        {
+            ChatGptUpdateRestartWatcher.TryStartDetachedWatcher(
+                launchedPid,
+                explicitProxyUri,
+                explicitConfigPath,
+                extraArguments,
+                logger);
+        }
+
+        return (0, launchedPid);
     }
 
     internal static AppLaunchPlan BuildLaunchPlan(
@@ -272,6 +329,8 @@ internal static class AppProxyLauncher
                 RunOptionalDbHubHook: false,
                 EnsureCoworkVmService: false,
                 RestartUnproxiedCindyInstance: false,
+                RestartUnproxiedChatGptInstance: false,
+                WatchChatGptUpdateRestart: false,
                 RequiresCloudCodeRelay: false,
                 RequiresAntigravityShim: false,
                 RequiresAntigravityIdePatch: false,
@@ -331,6 +390,8 @@ internal static class AppProxyLauncher
             RunOptionalDbHubHook: kind == TargetAppKind.ChatGpt,
             EnsureCoworkVmService: kind == TargetAppKind.Claude,
             RestartUnproxiedCindyInstance: kind == TargetAppKind.Cindy,
+            RestartUnproxiedChatGptInstance: kind == TargetAppKind.ChatGpt,
+            WatchChatGptUpdateRestart: kind == TargetAppKind.ChatGpt,
             RequiresCloudCodeRelay: requiresRelay,
             RequiresAntigravityShim: kind == TargetAppKind.Antigravity,
             RequiresAntigravityIdePatch: kind == TargetAppKind.AntigravityIde,
@@ -662,7 +723,7 @@ internal static class AppProxyLauncher
         return startInfo;
     }
 
-    private static void LaunchTargetProcess(AppLaunchPlan plan, AppLogger logger)
+    private static int? LaunchTargetProcess(AppLaunchPlan plan, AppLogger logger)
     {
         var targetDirectory = Path.GetDirectoryName(plan.ExecutablePath) ?? AppContext.BaseDirectory;
         var workingDirectory = ProcessProxyLauncher.ResolveAccessibleWorkingDirectory(
@@ -685,8 +746,9 @@ internal static class AppProxyLauncher
                 logger.Info($"启动目标程序 (MSIX 应用执行别名): {aliasPath} -> {plan.ExecutablePath}");
                 using var aliasProcess = Process.Start(aliasStartInfo)
                     ?? throw new InvalidOperationException("目标程序启动失败，Process.Start 返回 false。");
-                logger.Info($"目标程序已启动: pid={aliasProcess.Id}");
-                return;
+                var aliasPid = aliasProcess.Id;
+                logger.Info($"目标程序已启动: pid={aliasPid}");
+                return aliasPid;
             }
             catch (Exception aliasError)
             {
@@ -705,8 +767,9 @@ internal static class AppProxyLauncher
             logger.Info($"启动目标程序: {plan.ExecutablePath}");
             using var process = Process.Start(startInfo)
                 ?? throw new InvalidOperationException("目标程序启动失败，Process.Start 返回 false。");
-            logger.Info($"目标程序已启动: pid={process.Id}");
-            return;
+            var pid = process.Id;
+            logger.Info($"目标程序已启动: pid={pid}");
+            return pid;
         }
         catch (Exception directError) when (plan.IsPackagedApp || package is not null)
         {
@@ -722,7 +785,7 @@ internal static class AppProxyLauncher
                 var joinedArguments = string.Join(" ", plan.Arguments.Select(FormatActivationArgument));
                 var pid = ActivatePackagedApplicationOnSta(package.AppUserModelId, joinedArguments);
                 logger.Info($"已通过应用激活启动目标程序: pid={pid}");
-                return;
+                return pid > 0 ? (int)pid : null;
             }
             catch (Exception activationError)
             {
@@ -982,7 +1045,7 @@ internal static class AppProxyLauncher
         }
     }
 
-    private static string? TryGetProcessCommandLine(Process process)
+    internal static string? TryGetProcessCommandLine(Process process)
     {
         if (!OperatingSystem.IsWindows())
         {

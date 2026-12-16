@@ -39,7 +39,11 @@ internal static class Program
             ("cindy launch plan uses http proxy and restarts unproxied instance", CindyLauncherUsesHttpProxyAndRestartsUnproxiedInstance),
             ("packaged app identity parses execution alias for matched application", PackagedAppIdentityParsesExecutionAliasForMatchedApplication),
             ("packaged execution alias resolution prefers package-scoped path", PackagedExecutionAliasResolutionPrefersPackageScopedPath),
-            ("classify app recognizes ChatGPT execution alias", ClassifyAppRecognizesChatGptExecutionAlias)
+            ("classify app recognizes ChatGPT execution alias", ClassifyAppRecognizesChatGptExecutionAlias),
+            ("ChatGPT process evaluation classifies main, children, and CLI", ChatGptProcessEvaluationClassifiesMainChildrenAndCli),
+            ("ChatGPT launch plan enables unproxied restart and update watcher", ChatGptLaunchPlanEnablesUnproxiedRestartAndUpdateWatcher),
+            ("ChatGPT watcher exits cleanly on normal close", ChatGptWatcherExitsCleanlyOnNormalClose),
+            ("ChatGPT watcher takes over unproxied update restart", ChatGptWatcherTakesOverUnproxiedUpdateRestart)
         };
 
         var failures = 0;
@@ -866,6 +870,150 @@ internal static class Program
             appId: null,
             displayName: string.Empty);
         AssertEqual(TargetAppKind.ChatGpt, kind, "chatgpt-desktop alias classification");
+    }
+
+    private static void ChatGptProcessEvaluationClassifiesMainChildrenAndCli()
+    {
+        var snapshot = new ChatGptProcessSnapshot[]
+        {
+            new(101, "ChatGPT", "\"C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\OpenAI.Codex_2p2nqsd0c76g0\\chatgpt-desktop.exe\" --disable-quic --proxy-server=socks5://127.0.0.1:7890"),
+            new(102, "ChatGPT", "\"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe\" --type=renderer --lang=zh-CN"),
+            new(103, "ChatGPT", "\"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe\" --codex-update-attempt=00081950-a128-4b96-917b-3cbdfe8877a8"),
+            new(104, "codex", "\"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe\" app-server"),
+            new(105, "codex", "\"C:\\Users\\me\\AppData\\Roaming\\npm\\codex.exe\" --help")
+        };
+
+        var eval = ChatGptUpdateRestartWatcher.EvaluateProcesses(snapshot);
+        AssertEqual(1, eval.ProxiedMainProcessIds.Count, "proxied main count");
+        AssertEqual(101, eval.ProxiedMainProcessIds[0], "proxied main pid");
+        AssertEqual(1, eval.UnproxiedMainProcessIds.Count, "unproxied main count");
+        AssertEqual(103, eval.UnproxiedMainProcessIds[0], "unproxied main pid");
+        AssertEqual(true, eval.HasUpdateRestartProcess, "detected update restart arg");
+        AssertEqual(3, eval.AllDesktopProcessIds.Count, "desktop process count excludes standalone codex CLI");
+        AssertEqual(false, eval.AllDesktopProcessIds.Contains(104), "bundled codex.exe excluded");
+        AssertEqual(false, eval.AllDesktopProcessIds.Contains(105), "standalone codex CLI excluded");
+    }
+
+    private static void ChatGptLaunchPlanEnablesUnproxiedRestartAndUpdateWatcher()
+    {
+        var profile = ProxyEnvironmentProfile.Create("socks5://127.0.0.1:7890");
+        var chatGptPlan = AppProxyLauncher.BuildLaunchPlan(
+            @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            appId: "chatgpt",
+            "ChatGPT 应用",
+            profile);
+        var cursorPlan = AppProxyLauncher.BuildLaunchPlan(
+            @"C:\Users\me\AppData\Local\Programs\cursor\Cursor.exe",
+            appId: "cursor",
+            "Cursor 应用",
+            profile);
+
+        AssertEqual(true, chatGptPlan.RestartUnproxiedChatGptInstance, "ChatGPT restarts unproxied instance");
+        AssertEqual(true, chatGptPlan.WatchChatGptUpdateRestart, "ChatGPT enables update restart watcher");
+        AssertEqual(false, cursorPlan.RestartUnproxiedChatGptInstance, "Cursor does not restart ChatGPT");
+        AssertEqual(false, cursorPlan.WatchChatGptUpdateRestart, "Cursor does not enable ChatGPT watcher");
+    }
+
+    private static void ChatGptWatcherExitsCleanlyOnNormalClose()
+    {
+        var current = new List<ChatGptProcessSnapshot>
+        {
+            new(100, "ChatGPT", "\"chatgpt-desktop.exe\" --proxy-server=socks5://127.0.0.1:7890")
+        };
+        var terminated = 0;
+        var relaunched = 0;
+        var waitedPids = new List<int>();
+
+        ChatGptUpdateRestartWatcher.RunWatcherLoopAsync(
+            initialProcessId: 100,
+            captureProcesses: () => current.ToArray(),
+            waitForProcessExitAsync: (pid, _) =>
+            {
+                waitedPids.Add(pid);
+                current.Clear();
+                return Task.CompletedTask;
+            },
+            terminateUnproxiedAsync: _ =>
+            {
+                terminated++;
+                return Task.CompletedTask;
+            },
+            relaunchWithProxyAsync: () =>
+            {
+                relaunched++;
+                return Task.FromResult<int?>(null);
+            },
+            delayAsync: (_, _) => Task.CompletedTask,
+            logger: null,
+            CancellationToken.None,
+            startupWaitWindow: TimeSpan.FromMilliseconds(50),
+            restartWatchWindow: TimeSpan.FromMilliseconds(100),
+            updateReplayGracePeriod: TimeSpan.FromMilliseconds(10),
+            pollInterval: TimeSpan.FromMilliseconds(25)).GetAwaiter().GetResult();
+
+        AssertEqual(1, waitedPids.Count, "waited once");
+        AssertEqual(100, waitedPids[0], "waited pid 100");
+        AssertEqual(0, terminated, "no unproxied termination on normal close");
+        AssertEqual(0, relaunched, "no relaunch on normal close");
+    }
+
+    private static void ChatGptWatcherTakesOverUnproxiedUpdateRestart()
+    {
+        var current = new List<ChatGptProcessSnapshot>
+        {
+            new(100, "ChatGPT", "\"chatgpt-desktop.exe\" --proxy-server=socks5://127.0.0.1:7890")
+        };
+        var terminatedPids = new List<int>();
+        var relaunched = 0;
+        var waitedPids = new List<int>();
+
+        ChatGptUpdateRestartWatcher.RunWatcherLoopAsync(
+            initialProcessId: 100,
+            captureProcesses: () => current.ToArray(),
+            waitForProcessExitAsync: (pid, _) =>
+            {
+                waitedPids.Add(pid);
+                current.Clear();
+                if (pid == 100)
+                {
+                    // Simulate sihost.exe relaunching an unproxied ChatGPT after MSIX update.
+                    current.Add(new ChatGptProcessSnapshot(
+                        200,
+                        "ChatGPT",
+                        "\"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe\" --codex-update-attempt=abc"));
+                }
+
+                return Task.CompletedTask;
+            },
+            terminateUnproxiedAsync: pids =>
+            {
+                terminatedPids.AddRange(pids);
+                current.RemoveAll(p => pids.Contains(p.ProcessId));
+                return Task.CompletedTask;
+            },
+            relaunchWithProxyAsync: () =>
+            {
+                relaunched++;
+                current.Add(new ChatGptProcessSnapshot(
+                    300,
+                    "ChatGPT",
+                    "\"chatgpt-desktop.exe\" --proxy-server=socks5://127.0.0.1:7890"));
+                return Task.FromResult<int?>(300);
+            },
+            delayAsync: (_, _) => Task.CompletedTask,
+            logger: null,
+            CancellationToken.None,
+            startupWaitWindow: TimeSpan.FromMilliseconds(50),
+            restartWatchWindow: TimeSpan.FromMilliseconds(100),
+            updateReplayGracePeriod: TimeSpan.FromMilliseconds(10),
+            pollInterval: TimeSpan.FromMilliseconds(25)).GetAwaiter().GetResult();
+
+        AssertEqual(2, waitedPids.Count, "tracked initial and relaunched pids");
+        AssertEqual(100, waitedPids[0], "first tracked pid");
+        AssertEqual(300, waitedPids[1], "second tracked pid after takeover");
+        AssertEqual(1, terminatedPids.Count, "terminated unproxied pid count");
+        AssertEqual(200, terminatedPids[0], "terminated unproxied pid 200");
+        AssertEqual(1, relaunched, "relaunched once");
     }
 
     private static void WithTempDirectory(Action<string> body)
