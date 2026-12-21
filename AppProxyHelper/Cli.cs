@@ -21,6 +21,7 @@ public static class Cli
                 "launch" => await AppProxyLauncher.RunCliAsync(args[1..]),
                 "watch-chatgpt" => await ChatGptUpdateRestartWatcher.RunCliAsync(args[1..]),
                 "scripts" => CreateLauncherScripts(args),
+                "skydive" => await SkydiveSession.RunCliAsync(args[1..]),
                 "steam" => await SteamProxyCli.RunAsync(args[1..]),
                 _ => UnknownCommand(command)
             };
@@ -129,13 +130,11 @@ public static class Cli
         else
         {
             var app = TargetApplicationCatalog.FindInstalledById(appId)
-                ?? throw new CommandLineException($"未找到应用: {appId}。可用值: all, chatgpt, cursor, claude, cindy, antigravity, antigravity-ide, steam。");
+                ?? throw new CommandLineException($"未找到应用: {appId}。可用值: all, chatgpt, skydive, cursor, claude, cindy, antigravity, antigravity-ide, steam。");
             scripts.AddRange(ProxyLauncherScriptGenerator.CreateScripts(
-                app.ExecutablePath,
-                app.Name,
+                app,
                 proxyUri,
                 outputDirectory,
-                createShortcuts: true,
                 configPath: configPath));
         }
 
@@ -160,7 +159,7 @@ public static class Cli
 
         if (scripts.Count == 0)
         {
-            throw new CommandLineException("没有找到 ChatGPT、Cursor、Claude、Cindy、Antigravity 或 Steam。也可以用 --target 指定 exe。");
+            throw new CommandLineException("没有找到 ChatGPT、Skydive、Cursor、Claude、Cindy、Antigravity 或 Steam。也可以用 --target 指定 exe。");
         }
 
         Console.WriteLine("已生成代理快捷方式:");
@@ -228,7 +227,8 @@ public static class Cli
               EasyProxy init [--config app-proxy.json]
               EasyProxy check --config app-proxy.json
               EasyProxy run --config app-proxy.json
-              EasyProxy launch --app <id> | --target <exe> [--proxy URI] [--config app-proxy.json]
+              EasyProxy launch --app <id> | --target <exe> [--mode ask|normal|skydive] [--proxy URI] [--config app-proxy.json]
+              EasyProxy skydive start|check [--proxy URI] [--config PATH] [--tray] | status | stop
               EasyProxy scripts [--config app-proxy.json] [--app all|chatgpt|cursor|claude|cindy|antigravity|antigravity-ide|steam] [--out DIR]
               EasyProxy ui [--config app-proxy.json]
               EasyProxy steam start [--proxy URI | --direct]
@@ -237,8 +237,11 @@ public static class Cli
             说明:
               EasyProxy 会启动目标 Electron/Chromium 应用，并自动注入 --disable-quic、
               --proxy-server、--proxy-bypass-list 以及 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY
-              等环境变量。它面向 ChatGPT、Cursor、Claude、Cindy、Antigravity 这类桌面 AI 应用，不再提供
-              Transparent/WinDivert 透明拦截入口。
+              等环境变量。常规桌面 AI 应用均使用 Environment 模式；
+              ChatGPT-Proxy（--app chatgpt）在检测到本机包含 Skydive 组件时，启动会弹出
+              「1. 普通应用 / 2. Skydive 模式」选择，也可通过 --mode normal|skydive 直接指定；
+              Skydive 模式仅针对 Skydive.exe 原生进程启用窄作用域 WinDivert 透明代理
+              （支持 HTTPS/TLS SNI 与 SOCKS5 UDP WebRTC，不修改系统 Hosts）；
               steam 子命令通过独立本地 HTTPS 反向代理处理 Steam 网页流量；
               运行 EasyProxy steam --help 查看证书、Hosts 和后台服务说明。
             """);

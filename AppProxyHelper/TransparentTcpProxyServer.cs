@@ -27,6 +27,8 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
     private TcpListener? _listener;
     private Task? _acceptTask;
 
+    public int ListenPort { get; private set; }
+
     public TransparentTcpProxyServer(
         IPAddress listenAddress,
         int listenPort,
@@ -47,9 +49,10 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
     {
         _listener = new TcpListener(_listenAddress, _listenPort);
         _listener.Start(_config.ListenBacklog);
+        ListenPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _acceptTask = AcceptLoopAsync(_disposeCts.Token);
 
-        _logger.Info($"透明 TCP 转发器已监听: {_listenAddress}:{_listenPort}");
+        _logger.Info($"透明 TCP 转发器已监听: {_listenAddress}:{ListenPort}");
         return Task.CompletedTask;
     }
 
@@ -161,7 +164,7 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
                 return;
             }
 
-            using var upstream = new TcpClient();
+            var upstream = new TcpClient();
             TrackClient(upstream);
             upstream.NoDelay = true;
             client.NoDelay = true;
@@ -171,11 +174,13 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
             try
             {
                 var clientStream = client.GetStream();
+                _logger.Debug(
+                    $"透明 TCP 接入: localPort={localPort}, peer={remoteEndpoint}, original={original.RemoteAddress}:{original.RemotePort}");
                 var initialClientData = await ReadInitialClientDataAsync(clientStream, original, cancellationToken);
                 if (ShouldCloseIdleTlsProbe(original, initialClientData))
                 {
-                    _logger.Debug(
-                        $"透明 TLS 连接未收到客户端首包，已关闭空闲预连接: " +
+                    _logger.Warn(
+                        $"透明 TLS 连接未收到客户端首包，已关闭空闲连接: " +
                         $"localPort={localPort}, original={original.RemoteAddress}:{original.RemotePort}");
                     return;
                 }
@@ -186,20 +191,90 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
                     $"透明代理连接: pid-port={localPort}, original={original.RemoteAddress}:{original.RemotePort}, " +
                     $"target={connectTarget.Display}, proxy={_proxy.Scheme}://{_proxy.Host}:{_proxy.Port}");
 
-                upstreamStream = await ConnectThroughProxyAsync(upstream, connectTarget, cancellationToken);
+                byte[]? initialDownload = null;
+                byte[] remainingInitialUpload = initialClientData.Bytes;
+                if (initialClientData.IsCompleteTlsClientHello && _config.TlsHandshakeRetryCount > 0)
+                {
+                    var maxAttempts = 1 + Math.Clamp(_config.TlsHandshakeRetryCount, 0, 4);
+                    var firstPacketBuffer = new byte[8192];
+                    for (var attempt = 1; attempt <= maxAttempts; attempt++)
+                    {
+                        var attemptStarted = Environment.TickCount64;
+                        try
+                        {
+                            if (attempt > 1)
+                            {
+                                upstreamStream?.Dispose();
+                                upstreamStream = null;
+                                UntrackClient(upstream);
+                                upstream.Dispose();
+                                upstream = new TcpClient { NoDelay = true };
+                                TrackClient(upstream);
+                            }
+
+                            upstreamStream = await ConnectThroughProxyAsync(upstream, connectTarget, cancellationToken);
+                            await upstreamStream.WriteAsync(initialClientData.Bytes, cancellationToken);
+                            using var firstReadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                            firstReadCts.CancelAfter(Math.Max(_config.ProxyConnectTimeoutMs, 10000));
+                            var firstRead = await upstreamStream.ReadAsync(firstPacketBuffer, firstReadCts.Token);
+                            if (firstRead > 0)
+                            {
+                                initialDownload = firstPacketBuffer[..firstRead];
+                                remainingInitialUpload = Array.Empty<byte>();
+                                var handshakeMs = Environment.TickCount64 - attemptStarted;
+                                _logger.Info(
+                                    $"透明代理 TLS 握手首包就绪: target={connectTarget.Display}, " +
+                                    $"attempt={attempt}/{maxAttempts}, firstBytes={firstRead}, elapsedMs={handshakeMs}");
+                                break;
+                            }
+
+                            if (attempt < maxAttempts)
+                            {
+                                _logger.Warn(
+                                    $"透明代理 TLS 握手未收到上游数据，准备重试 ({attempt}/{maxAttempts}): " +
+                                    $"target={connectTarget.Display}, elapsedMs={Environment.TickCount64 - attemptStarted}");
+                                continue;
+                            }
+
+                            throw new IOException($"上游代理在 TLS 握手首包前关闭连接 (共尝试 {maxAttempts} 次)。");
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (attempt < maxAttempts
+                            && ex is IOException or SocketException or TimeoutException or OperationCanceledException)
+                        {
+                            _logger.Warn(
+                                $"透明代理 TLS 握手异常，准备重试 ({attempt}/{maxAttempts}): " +
+                                $"target={connectTarget.Display}, error={ex.GetType().Name}: {ex.Message}");
+                        }
+                    }
+
+                    if (initialDownload is not null)
+                    {
+                        await clientStream.WriteAsync(initialDownload, cancellationToken);
+                    }
+                }
+                else
+                {
+                    upstreamStream = await ConnectThroughProxyAsync(upstream, connectTarget, cancellationToken);
+                }
+
                 await TunnelAsync(
                     client,
                     clientStream,
-                    upstreamStream,
+                    upstreamStream ?? throw new InvalidOperationException("上游隧道未建立。"),
                     upstream,
                     original,
-                    initialClientData.Bytes,
+                    remainingInitialUpload,
+                    initialDownload?.Length ?? 0,
                     cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
             }
-            catch (Exception ex) when (ex is SocketException or IOException or InvalidOperationException)
+            catch (Exception ex) when (ex is SocketException or IOException or InvalidOperationException or TimeoutException)
             {
                 _logger.Error(
                     $"透明代理连接失败: localPort={localPort}, original={original.RemoteAddress}:{original.RemotePort}",
@@ -209,6 +284,8 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
             {
                 upstreamStream?.Dispose();
                 UntrackClient(upstream);
+                upstream.Dispose();
+                clientOwner.Dispose();
                 if (hasOriginal)
                 {
                     _connections.ReleaseConnection(original);
@@ -451,6 +528,7 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
         TcpClient upstreamClient,
         OriginalConnection original,
         byte[] initialUpload,
+        long initialDownloadBytes,
         CancellationToken cancellationToken)
     {
         var started = DateTimeOffset.Now;
@@ -462,6 +540,11 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
         }
 
         var proxyToClientProgress = new CopyProgress();
+        if (initialDownloadBytes > 0)
+        {
+            proxyToClientProgress.Report(initialDownloadBytes);
+        }
+
         using var tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var clientToProxy = CopyMeteredAsync("client->proxy", clientStream, upstreamStream, tunnelCts.Token);
         var proxyToClient = CopyMeteredAsync(
@@ -493,7 +576,8 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
 
         var c2p = initialUploadBytes
             + (first.Direction == "client->proxy" ? first.Bytes : second.Bytes);
-        var p2c = first.Direction == "proxy->client" ? first.Bytes : second.Bytes;
+        var p2c = initialDownloadBytes
+            + (first.Direction == "proxy->client" ? first.Bytes : second.Bytes);
         var elapsed = DateTimeOffset.Now - started;
         _logger.Info(
             $"透明代理连接结束: localPort={original.LocalPort}, original={original.RemoteAddress}:{original.RemotePort}, " +
@@ -581,12 +665,15 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
     {
         try
         {
-            client.Client.Shutdown(SocketShutdown.Send);
+            client.Client?.Shutdown(SocketShutdown.Send);
         }
         catch (SocketException)
         {
         }
         catch (ObjectDisposedException)
+        {
+        }
+        catch (NullReferenceException)
         {
         }
     }
@@ -595,12 +682,15 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
     {
         try
         {
-            client.Client.Shutdown(SocketShutdown.Both);
+            client.Client?.Shutdown(SocketShutdown.Both);
         }
         catch (SocketException)
         {
         }
         catch (ObjectDisposedException)
+        {
+        }
+        catch (NullReferenceException)
         {
         }
     }
@@ -700,7 +790,7 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         if (!_config.EnableDomainSniffing
-            || original.RemotePort != 443)
+            || !ShouldProbeTls(original))
         {
             return ClientInitialData.Empty;
         }
@@ -761,7 +851,24 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
                 $"host={normalizedSni}, bytes={used}");
         }
 
-        return new ClientInitialData(buffer[..used], normalizedSni);
+        var isCompleteTlsClientHello = IsCompleteSingleTlsClientHello(buffer.AsSpan(0, used));
+        return new ClientInitialData(buffer[..used], normalizedSni, isCompleteTlsClientHello);
+    }
+
+    internal static bool IsCompleteSingleTlsClientHello(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 9 || data[0] != 0x16 || data[1] != 0x03)
+        {
+            return false;
+        }
+
+        var recordLength = ReadUInt16(data, 3);
+        if (recordLength < 4 || data.Length != 5 + recordLength)
+        {
+            return false;
+        }
+
+        return data[5] == 0x01 && ReadUInt24(data, 6) == recordLength - 4;
     }
 
     private static async Task<int> ReadTlsProbeBytesAsync(
@@ -784,7 +891,7 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
     private bool ShouldProbeTls(OriginalConnection original)
     {
         return _config.EnableDomainSniffing
-            && original.RemotePort == 443;
+            && original.RemotePort is 443 or 5349 or 8443;
     }
 
     private static ProxyConnectTarget GetProxyConnectTarget(OriginalConnection original, string? sniHost)
@@ -1097,9 +1204,9 @@ internal sealed class TransparentTcpProxyServer : IAsyncDisposable
         }
     }
 
-    private readonly record struct ClientInitialData(byte[] Bytes, string? SniHost)
+    private readonly record struct ClientInitialData(byte[] Bytes, string? SniHost, bool IsCompleteTlsClientHello)
     {
-        public static ClientInitialData Empty { get; } = new(Array.Empty<byte>(), null);
+        public static ClientInitialData Empty { get; } = new(Array.Empty<byte>(), null, false);
     }
 
     private readonly record struct ProxyConnectTarget(string Host, ushort Port, IPAddress? Address)

@@ -23,6 +23,17 @@ internal static class ProxyLauncherScriptGenerator
     }
 
     public static IReadOnlyList<string> CreateScripts(
+        TargetApplicationPreset app,
+        string proxyUri,
+        string? outputDirectory = null,
+        string? configPath = null)
+    {
+        // Multiple entry points can share one executable (ChatGPT and Skydive).
+        return CreateScripts(app.ExecutablePath, app.Name, proxyUri, outputDirectory,
+            configPath: configPath, appId: app.Id);
+    }
+
+    public static IReadOnlyList<string> CreateScripts(
         string executablePath,
         string displayName,
         string proxyUri,
@@ -30,7 +41,8 @@ internal static class ProxyLauncherScriptGenerator
         bool createShortcuts = true,
         string? configPath = null,
         bool persistSettings = true,
-        string? iconsDirectory = null)
+        string? iconsDirectory = null,
+        string? appId = null)
     {
         if (string.IsNullOrWhiteSpace(executablePath))
         {
@@ -60,8 +72,8 @@ internal static class ProxyLauncherScriptGenerator
             LauncherProfileStore.Save(proxyUri, configPath: configPath);
         }
 
-        var kind = AppProxyLauncher.ClassifyApp(fullExecutablePath, appId: null, displayName);
-        var appId = AppProxyLauncher.GetCanonicalAppId(kind);
+        var kind = AppProxyLauncher.ClassifyApp(fullExecutablePath, appId, displayName);
+        appId ??= AppProxyLauncher.GetCanonicalAppId(kind);
 
         if (!isSteam)
         {
@@ -102,6 +114,10 @@ internal static class ProxyLauncherScriptGenerator
         if (createShortcuts && string.IsNullOrWhiteSpace(outputDirectory))
         {
             RemoveShortcuts("Codex-Proxy.lnk");
+            if (kind == TargetAppKind.ChatGpt && !string.Equals(appId, "skydive", StringComparison.OrdinalIgnoreCase))
+            {
+                RemoveShortcuts("Skydive-Proxy.lnk");
+            }
         }
 
         return createdShortcuts;
@@ -115,13 +131,7 @@ internal static class ProxyLauncherScriptGenerator
         var scripts = new List<string>();
         foreach (var app in TargetApplicationCatalog.FindInstalled())
         {
-            scripts.AddRange(CreateScripts(
-                app.ExecutablePath,
-                app.Name,
-                proxyUri,
-                outputDirectory,
-                createShortcuts: true,
-                configPath: configPath));
+            scripts.AddRange(CreateScripts(app, proxyUri, outputDirectory, configPath));
         }
 
         return scripts;
@@ -140,7 +150,7 @@ internal static class ProxyLauncherScriptGenerator
         var fullExecutablePath = Path.GetFullPath(executablePath);
         var resolvedAppId = appId ?? AppProxyLauncher.GetCanonicalAppId(
             AppProxyLauncher.ClassifyApp(fullExecutablePath, appId: null, displayName));
-        var shortcutName = GetShortcutName(fullExecutablePath, displayName)
+        var shortcutName = GetShortcutName(fullExecutablePath, displayName, resolvedAppId)
             ?? MakeSafeFileName(Path.GetFileNameWithoutExtension(fullExecutablePath) + "-Proxy") + ".lnk";
 
         var args = new List<string>();
@@ -149,25 +159,36 @@ internal static class ProxyLauncherScriptGenerator
             args.Add(QuoteArgument(helperAssemblyPath));
         }
 
-        args.Add("launch");
-        if (!string.IsNullOrWhiteSpace(resolvedAppId))
+        if (string.Equals(resolvedAppId, "skydive", StringComparison.OrdinalIgnoreCase))
         {
-            args.Add("--app");
-            args.Add(resolvedAppId);
-            if (includeFallbackTarget)
-            {
-                args.Add("--target");
-                args.Add(QuoteArgument(fullExecutablePath));
-            }
+            // Method 2 desktop entry: start narrow Skydive.exe WinDivert interception in tray mode,
+            // allowing users to open Skydive directly from the ChatGPT sidebar without restarting ChatGPT.
+            args.Add("skydive");
+            args.Add("start");
+            args.Add("--tray");
         }
         else
         {
-            args.Add("--target");
-            args.Add(QuoteArgument(fullExecutablePath));
-            if (!string.IsNullOrWhiteSpace(displayName))
+            args.Add("launch");
+            if (!string.IsNullOrWhiteSpace(resolvedAppId))
             {
-                args.Add("--name");
-                args.Add(QuoteArgument(displayName));
+                args.Add("--app");
+                args.Add(resolvedAppId);
+                if (includeFallbackTarget)
+                {
+                    args.Add("--target");
+                    args.Add(QuoteArgument(fullExecutablePath));
+                }
+            }
+            else
+            {
+                args.Add("--target");
+                args.Add(QuoteArgument(fullExecutablePath));
+                if (!string.IsNullOrWhiteSpace(displayName))
+                {
+                    args.Add("--name");
+                    args.Add(QuoteArgument(displayName));
+                }
             }
         }
 
@@ -230,8 +251,13 @@ internal static class ProxyLauncherScriptGenerator
         throw new InvalidOperationException("无法定位 EasyProxy 启动程序，请从完整的 EasyProxy 程序目录运行后重新生成快捷方式。");
     }
 
-    internal static string? GetShortcutName(string executablePath, string displayName)
+    internal static string? GetShortcutName(string executablePath, string displayName, string? appId = null)
     {
+        if (string.Equals(appId, "skydive", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Skydive-Proxy.lnk";
+        }
+
         if (TargetApplicationCatalog.IsSteamExecutable(executablePath))
         {
             return "Steam-Proxy.lnk";

@@ -32,6 +32,29 @@ C:\Program Files\WindowsApps\OpenAI.Codex_26.519.2736.0_x64__2p2nqsd0c76g0
 
 生成入口为 `ChatGPT-Proxy.lnk`。
 
+### Skydive（集成于 ChatGPT-Proxy）
+
+Windows 版 Skydive 与 ChatGPT 共用 `OpenAI.Codex` 包和主程序（存在 `resources\skydive\Skydive.exe` 时自动识别）。桌面入口统一收敛到 `ChatGPT-Proxy.lnk`（`EasyProxy.exe launch --app chatgpt`），生成 `ChatGPT-Proxy.lnk` 时自动清理旧版 `Skydive-Proxy.lnk`；双击启动时弹出 `ChatGptLaunchModeDialog` 让用户明确选择：
+
+- **1. 普通应用**：走常规 `Environment` 模式与 `CODEX_HOME\.env`，免 UAC 提权；
+- **2. Skydive 模式**：先开启仅针对 `Skydive.exe` 的进程级 WinDivert 透明代理（系统托盘常驻、同上游自动复用、上游变更自动切换），再启动带代理的 ChatGPT；会话随 ChatGPT 与 Skydive 全部退出（35s 更新重启宽限）自动回收，也可右键托盘图标随时手动停止。
+
+命令行提供 `--mode ask|normal|skydive`（`watch-chatgpt` 自动更新接管直接调用 `LaunchWithResultAsync` 不弹窗），并兼容保留 `EasyProxy skydive start|check|status|stop` 与 `EasyProxy launch --app skydive`。GUI 首页右键 `ChatGPT 应用` 可直接查看状态、诊断（TLS + UDP）或手动启停 Skydive 透明代理。
+
+静态分析与实机验证确认：`Skydive.exe` 是声明 `uiAccess="true"` 的 Swift + WinUI 3 原生程序，由 `ChatGPT.exe` 通过 `windows-account.node` 调用 `ShellExecuteExW` 拉起 MSIX 别名 `openai-skydive-taskbar.exe`，不继承父进程代理环境变量；其 HTTPS 控制/信令面使用 `FoundationNetworking.dll`（内嵌 `libcurl` + Schannel，访问 `chatgpt.com`、`ab.chatgpt.com` 及 Statsig `skydive_tc_destination` 下发地址），核心实时视频/语音/操控 DataChannel 使用 `SkydiveRTC.dll`（Google `libwebrtc` + BoringSSL，无内置代理客户端，直接向动态远端 IP 与 UDP 端口收发），子进程 `codex.exe` 读取 `%CODEX_HOME%\.env`。
+
+#### 2026-12-21 Windows 实测与方案切换
+
+- 早期 Hosts + 3 域名 TCP 443 透传方案实测：仅 `chatgpt.com`、`ab.chatgpt.com` 的 HTTPS 经 SOCKS5 转发，`Skydive.exe` 未访问 `api.openai.com`（该字符串仅为 JWT claims 键名）；语音任务显示 `Couldn't connect to Skydive`（绑定 6 个本地 UDP 端口），同时上游代理自身存在坏节点导致的 ~5.4s TLS 握手 EOF；独立测试确认上游支持 SOCKS5 `UDP ASSOCIATE`。
+- 因此将 Skydive 正式切换为 **窄作用域进程级 WinDivert 透明代理**（不修改系统 Hosts，不引入 CA 证书，也不恢复面向 Electron 应用的全局透明模式）：
+  1. **严格隔离作用域**：仅按进程名及路径后缀 `resources\skydive\Skydive.exe` 匹配 `Skydive.exe`，`TrackChildProcesses = false`（`ChatGPT.exe` 保持 `Environment` 模式，`codex.exe` 沿用 `%CODEX_HOME%\.env`），且排除 EasyProxy 自身 PID。
+  2. **TCP + TLS SNI + 首包重试**：`TransparentTcpProxyServer` 使用临时空闲端口（`RedirectListenPort = 0`）、对 443/5349/8443 做 TLS SNI 嗅探，并对完整单记录 `ClientHello` 在未收到上游首字节前做最多 2 次自动重试，抵御多节点代理池中失效节点导致的 5s EOF。
+  3. **WebRTC UDP 转发**：关闭 `BlockQuicUdp443`；当上游为 `socks5://` 时启用改造后的 `TransparentUdpProxyServer`——按本地 `LocalPort` 复用同一条 SOCKS5 `UDP ASSOCIATE`，在 WinDivert 捕获出站 UDP 后直接丢弃原包并通过 `SendOnly` 句柄构造完整 IPv4+UDP 包注入入站回包，保留 Cone NAT 映射与 Full-Cone 远端源地址，覆盖 STUN/ICE/DTLS/SRTP/SCTP；旁路回环、RFC1918 私网、链路本地、多播与广播地址。
+  4. **IPv6 防旁路**：对命中 `Skydive.exe` 的非回环 IPv6 出站在 `Socket` (`CONNECT`) 与 `Network` 层直接阻断，迫使 `libcurl` 与 `libwebrtc` 回落到被代理的 IPv4。
+  5. **按需驱动与命名管道租约**：`SkydiveSession` 在常规无驱动发行包基础上按需检查或下载校验 SHA-256 后的 WinDivert 2.2.2 至 `%LOCALAPPDATA%\EasyProxy\WinDivert\<arch>`；通过用户 SID 隔离的命名管道传递代理配置（避免命令行泄露凭据）并维持租约，启动器退出或崩溃时提权助手自动释放 WinDivert 句柄。
+  6. **第三方 WFP 防火墙兼容与 TCP 挥手宽限**：实机排查发现火绒 6.0 网络防护 WFP 驱动（`hrwfpdrv.sys`）会对带载荷的 TCP 数据包（`ClientHello`/`ServerHello`）重注入，使 WinDivert 将其标为 `Impostor=1`，因此网络层过滤器不排除 `impostor`（未改写透传包保持原始 `Impostor` 以保留 TTL 防环路保护）；同时为 `Win32Error=1450` 提供安全软件漏洞驱动拦截（BYOVD）说明，并在 TCP 连接释放后保留 5 秒挥手宽限映射以完整转发 `FIN`/`ACK`。
+  7. **诊断与实机验证**：`skydive check` 免提权执行驱动检查、每域名 3 次连续 TLS 稳定性探测及 SOCKS5 `UDP ASSOCIATE` DNS 实测；2026-12-21 Windows 实机验证确认 `ab.chatgpt.com`、`chatgpt.com`、Azure WebRTC TURN TCP 与共享 SOCKS5 UDP 转发（单端口复用 4 个远端节点收发数千包、逾 2 MB 实时流）全部贯通，Skydive 语音与操控可用且 Hosts 零改动。
+
 ### Cursor
 
 Cursor 使用 Chromium 参数、环境变量（含 `NODE_USE_ENV_PROXY=1`）和用户 settings 注入。
@@ -144,7 +167,7 @@ CLI 保留 `steam start [--proxy URI | --direct]`、`steam stop`、`steam status
 - `AppProxyHelper/AppProxyLauncher.cs`：`EasyProxy launch` 动态启动入口与启动期自愈引擎（最新路径寻址、环境注入、配置同步、MSIX 激活回退、Cindy 单例处理等）。
 - `AppProxyHelper/LauncherProfileStore.cs`：持久化及动态解析当前生效的代理配置（`%LOCALAPPDATA%\EasyProxy\launcher-settings.json`）。
 - `AppProxyHelper/ShortcutIconCache.cs`：提取并本地缓存目标程序 `.ico` 图标至 `%LOCALAPPDATA%\EasyProxy\Icons\`。
-- `AppProxyHelper/TargetApplicationCatalog.cs`：自动发现 ChatGPT、Cursor、Claude、Cindy、Antigravity、Antigravity IDE 和 Steam。
+- `AppProxyHelper/TargetApplicationCatalog.cs`：自动发现 ChatGPT、Skydive、Cursor、Claude、Cindy、Antigravity、Antigravity IDE 和 Steam。
 - `AppProxyHelper/AntigravityCloudCodeRelay.cs`：Antigravity 系列 CloudCode 本机 relay。
 - `AppProxyHelper/AntigravityLanguageServerShim.cs`：Antigravity 主应用自愈 shim 与 Antigravity IDE 哈希隔离 patched server 缓存生成。
 - `AppProxyHelper/AppProxyGui.cs`：WinForms GUI。

@@ -452,6 +452,11 @@ internal static class ChatGptUpdateRestartWatcher
         return null;
     }
 
+    internal static bool HasRunningDesktopProcess()
+    {
+        return CaptureDesktopProcesses().Count > 0;
+    }
+
     private static IReadOnlyList<ChatGptProcessSnapshot> CaptureDesktopProcesses()
     {
         var result = new List<ChatGptProcessSnapshot>();

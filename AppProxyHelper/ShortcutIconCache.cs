@@ -56,7 +56,12 @@ internal static class ShortcutIconCache
 
         try
         {
-            var extractedBytes = TryExtractIconBytes(fullExecutablePath);
+            var skydiveIcon = Path.Combine(Path.GetDirectoryName(fullExecutablePath)!,
+                "resources", "skydive", "SkydiveAppIcon.ico");
+            var extractedBytes = iconKey.Equals("skydive", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(skydiveIcon)
+                ? File.ReadAllBytes(skydiveIcon)
+                : TryExtractIconBytes(fullExecutablePath);
             if (extractedBytes is { Length: > 0 })
             {
                 Directory.CreateDirectory(directory);

@@ -14,7 +14,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-blue)
 ![.NET](https://img.shields.io/badge/.NET-10-512BD4)
 
-EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Cindy、Antigravity 和 Steam 统一生成 `*-Proxy` 快捷方式。填写代理地址、勾选应用，即可从桌面或开始菜单使用新入口启动。
+EasyProxy 面向 Windows 用户，为 ChatGPT（含 Skydive 模式）、Cursor、Claude、Cindy、Antigravity 和 Steam 统一生成 `*-Proxy` 快捷方式。填写代理地址、勾选应用，即可从桌面或开始菜单使用新入口启动。
 
 本仓库名为 **EasyAgentProxy**，应用及可执行文件名称为 **EasyProxy / EasyProxy.exe**。使用前需要准备可用的上游代理服务。
 
@@ -28,13 +28,13 @@ EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Cindy、Antigr
 - **CLI 右键菜单**：为 Claude Code、Codex CLI 添加“在此处打开”入口。
 - **连接诊断**：检查端口、代理握手、CONNECT 和 TLS，提供动态日志。
 
-桌面 AI 应用使用 `Environment` 模式，Steam 使用独立的网页代理流程。历史 Transparent/WinDivert 源码仍保留，当前 GUI、CLI 和发布包不提供透明拦截入口。
+桌面 AI 应用（Electron/Chromium）使用 `Environment` 模式，Steam 使用独立的网页反向代理流程，Skydive 原生进程（`Skydive.exe`）使用窄作用域的进程级 WinDivert 透明代理（TCP + SOCKS5 UDP，不修改系统 Hosts）。常规发行包默认不捆绑 WinDivert 驱动，首次使用 Skydive 代理时按需下载并校验 SHA-256。
 
 ## 支持的应用
 
 | 应用 | `--app` 参数 | 默认快捷方式 | 专用适配 |
 | --- | --- | --- | --- |
-| ChatGPT Desktop | `chatgpt` | `ChatGPT-Proxy` | 动态解析 MSIX 安装目录，持久化后端代理变量 |
+| ChatGPT Desktop | `chatgpt` | `ChatGPT-Proxy` | 动态解析 MSIX 安装目录、持久化 `.env`；检测到 Skydive 时启动弹出「1. 普通应用 / 2. Skydive 模式」选择（仅对 `Skydive.exe` 启用 WinDivert TCP + SOCKS5 UDP 透明代理） |
 | Cursor | `cursor` | `Cursor-Proxy` | 合并编辑器代理设置 |
 | Claude Desktop | `claude` | `Claude-Proxy` | HTTP 兼容代理、MSIX 启动回退及 Cowork 服务检查 |
 | Cindy | `cindy` | `Cindy-Proxy` | HTTP 兼容代理、无代理后台实例自动重启 |
@@ -66,7 +66,7 @@ EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Cindy、Antigr
 .\EasyProxy.exe scripts --app all --proxy http://127.0.0.1:7890
 
 # 只为指定应用生成入口；--app 可替换为上表中的值
-.\EasyProxy.exe scripts --app chatgpt --proxy http://127.0.0.1:7890
+.\EasyProxy.exe scripts --app chatgpt --proxy socks5://127.0.0.1:7890
 .\EasyProxy.exe scripts --app steam --proxy socks5://127.0.0.1:7890
 
 # 在默认的已安装应用生成流程中，额外加入指定 exe
@@ -101,6 +101,39 @@ EasyProxy 面向 Windows 用户，为 ChatGPT、Cursor、Claude、Cindy、Antigr
 ChatGPT、Claude 的 MSIX 路径从当前用户的 AppX 注册表项读取，并按版本号选择最新包，失败时回退到 WindowsApps 目录枚举。启动时再次解析路径，先尝试直接运行，失败后通过包激活启动；此流程避免依赖可能阻塞的 `Get-AppxPackage` 查询。
 
 代理脚本会写入上述应用设置及 `.env`。这些是持久的用户配置，也可能影响从其他入口启动的相关组件；删除快捷方式不会自动撤销这些设置。
+
+### Skydive（集成于 ChatGPT-Proxy）
+
+检测到 ChatGPT 安装目录中的 `resources\skydive\Skydive.exe` 后，Skydive 代理直接集成在统一的 **`ChatGPT-Proxy`** 桌面入口中，不再产生重复的 `Skydive-Proxy` 快捷方式。双击 `ChatGPT-Proxy` 时会弹出模式选择窗口（支持键盘数字键 `1` / `2` 快速选择）：
+
+1. **1. 普通应用**：常规 `Environment` 模式启动 ChatGPT 并同步 `%CODEX_HOME%\.env`，**免管理员权限**。
+2. **2. Skydive 模式**：先开启仅针对 `Skydive.exe` 的进程级 WinDivert 透明代理（带系统托盘图标，同上游自动复用不重复弹 UAC），再启动带代理的 ChatGPT；当 ChatGPT 与 Skydive 全部退出后自动停止并释放驱动，也可随时右键托盘图标手动停止。
+
+命令行也支持通过 `--mode normal` 或 `--mode skydive` 跳过选择弹窗直接启动（如 `EasyProxy launch --app chatgpt --mode skydive`）。
+
+**为什么使用窄作用域 WinDivert 透明代理**：Windows 版 `Skydive.exe` 是带 `uiAccess="true"` 的 Swift + WinUI 3 原生程序，由 `ChatGPT.exe` 经 MSIX 执行别名拉起，不会继承父进程代理环境变量；同时其语音、实时画面与操控通道运行在内置 WebRTC 引擎（`SkydiveRTC.dll`）上，直接连接动态远端 IP 与 UDP 端口。
+
+- **严格进程隔离，不改 Hosts**：仅按进程名及路径匹配 `resources\skydive\Skydive.exe`（不跟踪 `codex.exe` 子进程，也不影响 `ChatGPT.exe`、浏览器或系统其他软件），**不修改 Windows Hosts**，无需安装 CA 证书。
+- **全协议覆盖（TCP + WebRTC UDP）**：
+  - TCP 连接自动做 TLS SNI 嗅探，经上游代理远端解析域名，支持完整 `ClientHello` 首包失败自动重试；
+  - 上游使用 `socks5://` 时自动启用 **按本地端口复用的 SOCKS5 `UDP ASSOCIATE`**（Direct WinDivert 注入），覆盖 WebRTC STUN/ICE/DTLS/SRTP/SCTP 与 Full-Cone 回包；
+  - 自动阻断 `Skydive.exe` 的非回环 IPv6 出站，使其回落到被代理的 IPv4，防止旁路。
+- **按需驱动缓存与安全租约**：主程序单文件发布默认不包含 WinDivert 驱动；首次启用 Skydive 代理时优先复用系统/目录已有驱动，缺失时自动下载官方 WinDivert 2.2.2 到 `%LOCALAPPDATA%\EasyProxy\WinDivert\<arch>` 并校验 SHA-256。启动时请求一次 UAC 提权，提权助手通过用户隔离的命名管道租约跟踪启动器，退出或异常终止时自动释放 WinDivert 句柄。
+- **上游协议要求**：Skydive 语音与实时视频依赖 WebRTC UDP，**强烈建议使用支持 UDP 的 `socks5://` 代理**（例如本地混合端口 `socks5://127.0.0.1:7890`）。填写 `http://` 时仅代理 TCP，无法转发 UDP。
+
+如需排查或手动启停 Skydive 透明代理，可在 GUI 首页右键 `ChatGPT 应用`，或执行以下命令：
+
+```powershell
+# 无需提权，检查驱动、连续 TLS 稳定性与 SOCKS5 UDP ASSOCIATE
+.\EasyProxy.exe skydive check --proxy socks5://127.0.0.1:7890
+
+# 手动启动/查看/停止 Skydive 进程级透明代理（省略 --proxy 时使用已保存配置）
+.\EasyProxy.exe skydive start --tray
+.\EasyProxy.exe skydive status
+.\EasyProxy.exe skydive stop
+```
+
+日志位于 `%LOCALAPPDATA%\EasyProxy\logs`。
 
 ### Antigravity relay
 

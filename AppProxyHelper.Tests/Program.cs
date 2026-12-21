@@ -14,6 +14,13 @@ internal static class Program
             ("codex launcher script keeps all proxy environment", CodexLauncherScriptKeepsAllProxyEnvironment),
             ("codex dotenv preserves unrelated values and replaces proxy values", CodexDotEnvPreservesUnrelatedValues),
             ("ChatGPT launcher generation creates one proxy shortcut", ChatGptLauncherGenerationCreatesOneEntry),
+            ("Skydive is detected only with its companion and shares the proxied ChatGPT host", SkydiveUsesChatGptHost),
+            ("Skydive builds narrow WinDivert interception config for TCP and SOCKS5 UDP", SkydiveTests.Config),
+            ("Skydive disposes WinDivert session when launcher pipe disconnects", SkydiveTests.Lease),
+            ("Skydive shares one SOCKS5 UDP association per local port with Full-Cone inbound injection", SkydiveTests.SharedUdpRelay),
+            ("Skydive bypasses LAN/multicast, excludes self PID, and drops tracked IPv6", SkydiveTests.PacketRewriterAndIPv6),
+            ("Skydive retries complete TLS ClientHello before response when upstream closes", SkydiveTests.TcpTlsRetry),
+            ("ChatGPT launch mode resolves ask, normal, skydive, and unified catalog", SkydiveTests.ChatGptModeResolution),
             ("shortcut target rebases away from sandbox profile", ShortcutTargetRebasesAwayFromSandboxProfile),
             ("shortcut specification targets EasyProxy launch for known and custom apps", ShortcutSpecificationTargetsEasyProxyLaunch),
             ("cursor launch plan enables Node environment proxy", CursorLauncherEnablesNodeEnvironmentProxy),
@@ -168,6 +175,36 @@ internal static class Program
             {
                 Environment.SetEnvironmentVariable("CODEX_HOME", previousCodexHome);
             }
+        });
+    }
+
+    private static void SkydiveUsesChatGptHost()
+    {
+        WithTempDirectory(root =>
+        {
+            var host = Path.Combine(root, "ChatGPT.exe");
+            File.WriteAllBytes(host, []);
+            AssertEqual(null, TargetApplicationCatalog.GetSkydivePreset(host), "older ChatGPT");
+            var resources = Directory.CreateDirectory(Path.Combine(root, "resources", "skydive")).FullName;
+            File.WriteAllBytes(Path.Combine(resources, "Skydive.exe"), []);
+            var preset = TargetApplicationCatalog.GetSkydivePreset(host)!;
+            AssertEqual("skydive", preset.Id, "separate app id");
+            AssertEqual(host, preset.ExecutablePath, "host executable");
+            var profile = ProxyEnvironmentProfile.Create("socks5://127.0.0.1:7890");
+            var chat = AppProxyLauncher.BuildLaunchPlan(host, "chatgpt", "ChatGPT", profile);
+            var sky = AppProxyLauncher.BuildLaunchPlan(host, preset.Id, preset.Name, profile, ["--extra"]);
+            AssertEqual(false, chat.Arguments.Contains("--open-skydive"), "regular ChatGPT unchanged");
+            AssertEqual(true, sky.Arguments.SequenceEqual([.. chat.Arguments, "--open-skydive", "--extra"]), "proxy flags and extra args");
+            AssertEqual(true, sky.WriteCodexDotEnv && sky.RestartUnproxiedChatGptInstance && sky.WatchChatGptUpdateRestart, "host proxy lifecycle");
+            AssertEqual("1", sky.EnvironmentVariables["NODE_USE_ENV_PROXY"], "Node proxy");
+            AssertEqual("http://127.0.0.1:7890", sky.EnvironmentVariables["HTTPS_PROXY"], "HTTPS proxy");
+            AssertEqual("skydive", sky.IconKey, "separate icon");
+            var replay = AppProxyLauncher.BuildLaunchPlan(host, preset.Id, preset.Name, profile, ["--open-skydive"]);
+            AssertEqual(1, replay.Arguments.Count(a => a == "--open-skydive"), "one switch");
+            var spec = ProxyLauncherScriptGenerator.BuildShortcutSpecification(
+                host, preset.Name, Path.Combine(root, "EasyProxy.exe"), null, "skydive.ico,0", preset.Id);
+            AssertEqual("Skydive-Proxy.lnk", spec.ShortcutName, "does not overwrite ChatGPT");
+            AssertEqual("skydive start --tray", spec.Arguments, "Method 2 tray entry with no versioned path");
         });
     }
 
@@ -579,6 +616,7 @@ internal static class Program
                 <Package>
                   <Applications>
                     <Application Id="Codex" Executable="app\Codex.exe" />
+                    <Application Id="Skydive" Executable="app/ChatGPT.exe" xmlns:uap10="urn:uap10" uap10:Parameters="--open-skydive" />
                     <Application Id="ChatGPT" Executable="app\ChatGPT.exe" />
                   </Applications>
                 </Package>

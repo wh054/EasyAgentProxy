@@ -12,7 +12,11 @@ internal static class TargetApplicationCatalog
     public static IReadOnlyList<TargetApplicationPreset> FindInstalled()
     {
         var presets = new List<TargetApplicationPreset>();
-        AddTargetPreset(presets, "chatgpt", "ChatGPT 应用", GetChatGptCandidates());
+        var chatGpt = FindFirstExistingFile(GetChatGptCandidates());
+        if (chatGpt is not null)
+        {
+            presets.Add(new TargetApplicationPreset("chatgpt", "ChatGPT 应用", chatGpt));
+        }
         AddTargetPreset(presets, "cursor", "Cursor 应用", GetCursorCandidates());
         AddTargetPreset(presets, "claude", "Claude 应用", GetClaudeCandidates());
         AddTargetPreset(presets, "cindy", "Cindy 应用", GetCindyCandidates());
@@ -27,6 +31,12 @@ internal static class TargetApplicationCatalog
         if (id.Equals("codex", StringComparison.OrdinalIgnoreCase))
         {
             id = "chatgpt";
+        }
+
+        if (id.Equals("skydive", StringComparison.OrdinalIgnoreCase))
+        {
+            var chatGpt = FindFirstExistingFile(GetChatGptCandidates());
+            return chatGpt is not null ? GetSkydivePreset(chatGpt) : null;
         }
 
         return FindInstalled()
@@ -101,6 +111,18 @@ internal static class TargetApplicationCatalog
         }
 
         return null;
+    }
+
+    internal static TargetApplicationPreset? GetSkydivePreset(string chatGptPath)
+    {
+        // The MSIX entry point is ChatGPT.exe --open-skydive. The companion
+        // needs the host to establish its settings connection and account.
+        var directory = Path.GetDirectoryName(chatGptPath);
+        return directory is not null
+            && Path.GetFileName(chatGptPath).Equals("ChatGPT.exe", StringComparison.OrdinalIgnoreCase)
+            && File.Exists(Path.Combine(directory, "resources", "skydive", "Skydive.exe"))
+            ? new TargetApplicationPreset("skydive", "Skydive", chatGptPath)
+            : null;
     }
 
     private static IEnumerable<string> GetChatGptCandidates()

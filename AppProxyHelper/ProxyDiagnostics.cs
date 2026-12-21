@@ -81,6 +81,37 @@ public static class ProxyDiagnostics
             ? "测试 SOCKS5 无认证握手。"
             : "测试 SOCKS5 用户名密码认证握手。");
 
+        await NegotiateSocks5Async(stream, proxy, cancellationToken);
+        logger.Info("SOCKS5 握手通过。");
+
+        if (!config.Diagnostics.TestProxyConnect)
+        {
+            logger.Info("testProxyConnect=false，跳过通过代理连接外部目标的测试。");
+            return;
+        }
+
+        logger.Info($"测试 SOCKS5 CONNECT: {config.Diagnostics.ConnectTestHost}:{config.Diagnostics.ConnectTestPort}");
+        await ConnectSocks5Async(stream, config.Diagnostics.ConnectTestHost, config.Diagnostics.ConnectTestPort, cancellationToken);
+        logger.Info("SOCKS5 CONNECT 测试通过。");
+        await TestTlsHandshakeIfEnabledAsync(stream, config, logger, cancellationToken);
+    }
+
+    internal static async Task ConnectSocks5Async(Stream stream, string host, int port, CancellationToken cancellationToken)
+    {
+        var request = BuildSocks5ConnectRequest(host, port);
+        await stream.WriteAsync(request, cancellationToken);
+
+        var header = await ReadExactAsync(stream, 4, cancellationToken);
+        if (header[0] != 5 || header[1] != 0x00)
+        {
+            throw new InvalidOperationException($"SOCKS5 CONNECT 失败，reply=0x{header[1]:X2}");
+        }
+
+        await DrainSocksBindAddressAsync(stream, header[3], cancellationToken);
+    }
+
+    internal static async Task NegotiateSocks5Async(Stream stream, ProxyEndpoint proxy, CancellationToken cancellationToken)
+    {
         var methods = string.IsNullOrEmpty(proxy.UserInfo)
             ? new byte[] { 0x05, 0x01, 0x00 }
             : new byte[] { 0x05, 0x02, 0x00, 0x02 };
@@ -106,28 +137,6 @@ public static class ProxyDiagnostics
         {
             throw new InvalidOperationException($"SOCKS5 认证方法不支持: 0x{response[1]:X2}");
         }
-
-        logger.Info($"SOCKS5 握手通过，认证方法=0x{response[1]:X2}");
-
-        if (!config.Diagnostics.TestProxyConnect)
-        {
-            logger.Info("testProxyConnect=false，跳过通过代理连接外部目标的测试。");
-            return;
-        }
-
-        logger.Info($"测试 SOCKS5 CONNECT: {config.Diagnostics.ConnectTestHost}:{config.Diagnostics.ConnectTestPort}");
-        var request = BuildSocks5ConnectRequest(config.Diagnostics.ConnectTestHost, config.Diagnostics.ConnectTestPort);
-        await stream.WriteAsync(request, cancellationToken);
-
-        var header = await ReadExactAsync(stream, 4, cancellationToken);
-        if (header[1] != 0x00)
-        {
-            throw new InvalidOperationException($"SOCKS5 CONNECT 失败，reply=0x{header[1]:X2}");
-        }
-
-        await DrainSocksBindAddressAsync(stream, header[3], cancellationToken);
-        logger.Info("SOCKS5 CONNECT 测试通过。");
-        await TestTlsHandshakeIfEnabledAsync(stream, config, logger, cancellationToken);
     }
 
     private static async Task TestHttpProxyAsync(
@@ -157,6 +166,13 @@ public static class ProxyDiagnostics
 
         var target = $"{config.Diagnostics.ConnectTestHost}:{config.Diagnostics.ConnectTestPort}";
         logger.Info($"测试 HTTP CONNECT: {target}");
+        await ConnectHttpAsync(stream, proxy, target, cancellationToken);
+        logger.Info("HTTP CONNECT 测试通过。");
+        await TestTlsHandshakeIfEnabledAsync(stream, config, logger, cancellationToken);
+    }
+
+    internal static async Task ConnectHttpAsync(Stream stream, ProxyEndpoint proxy, string target, CancellationToken cancellationToken)
+    {
         var requestText =
             $"CONNECT {target} HTTP/1.1\r\n" +
             $"Host: {target}\r\n" +
@@ -176,14 +192,12 @@ public static class ProxyDiagnostics
         var response = await ReadHttpHeaderAsync(stream, cancellationToken);
         var statusLine = response.Split(new[] { "\r\n" }, StringSplitOptions.None)[0];
 
-        if (!statusLine.Contains(" 200 ", StringComparison.Ordinal)
-            && !statusLine.Contains(" 2", StringComparison.Ordinal))
+        var parts = statusLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2 || parts[0] is not ("HTTP/1.0" or "HTTP/1.1")
+            || !int.TryParse(parts[1], out var status) || status is < 200 or >= 300)
         {
             throw new InvalidOperationException($"HTTP CONNECT 响应异常: {statusLine}");
         }
-
-        logger.Info($"HTTP CONNECT 测试通过: {statusLine}");
-        await TestTlsHandshakeIfEnabledAsync(stream, config, logger, cancellationToken);
     }
 
     private static async Task TestTlsHandshakeIfEnabledAsync(

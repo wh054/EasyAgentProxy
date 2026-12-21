@@ -37,6 +37,7 @@ internal static class WinDivertFlags
 {
     public const ulong Sniff = 0x0001;
     public const ulong RecvOnly = 0x0004;
+    public const ulong SendOnly = 0x0008;
     public const ulong NoInstall = 0x0010;
 }
 
@@ -234,6 +235,7 @@ internal sealed class WinDivertNative : IDisposable
             1058 => "WinDivert 服务已被禁用，或关联的驱动设备没有启动。请运行环境修复，或将 WinDivert 服务启动类型改为手动。",
             1060 => "WinDivert 服务不存在，且当前模式未安装驱动。",
             1275 => "驱动被系统或安全软件阻止。",
+            1450 => "系统资源不足，无法完成请求的服务（若安装了火绒等安全软件，通常是「漏洞驱动拦截 / BYOVD 防护」拦截了 WinDivert64.sys；请在安全软件中放行该驱动后重试）。",
             1753 => "Base Filtering Engine 服务不可用。",
             _ => new Win32Exception(error).Message
         };

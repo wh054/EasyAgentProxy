@@ -365,10 +365,12 @@ public sealed class SteamProxyProcessController
         return response is null ? null : JsonSerializer.Deserialize<SteamProxyStatus>(response);
     }
 
-    private NamedPipeServerStream CreateControlPipe()
+    private NamedPipeServerStream CreateControlPipe() => CreateUserPipe(PipeName);
+
+    internal static NamedPipeServerStream CreateUserPipe(string name)
     {
         using var identity = WindowsIdentity.GetCurrent();
-        var user = identity.User ?? throw new InvalidOperationException("无法确定 Steam 代理用户身份。");
+        var user = identity.User ?? throw new InvalidOperationException("无法确定代理用户身份。");
         // CurrentUserOnly also checks elevation on Windows, preventing the unelevated
         // launcher from controlling its elevated worker. Use the exact user SID instead.
         var security = new PipeSecurity();
@@ -376,7 +378,7 @@ public sealed class SteamProxyProcessController
         security.SetOwner(user);
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null), PipeAccessRights.FullControl, AccessControlType.Deny));
         security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
-        return NamedPipeServerStreamAcl.Create(PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+        return NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 0, 0, security);
     }
 
@@ -487,7 +489,7 @@ public sealed class SteamProxyProcessController
         if (!IsAdministrator()) throw new InvalidOperationException("Steam Hosts 模式需要管理员权限，请通过 steam start 启动。");
     }
 
-    private static void FlushDns() => DnsFlushResolverCache();
+    internal static void FlushDns() => DnsFlushResolverCache();
     [System.Runtime.InteropServices.DllImport("dnsapi.dll", SetLastError = true)]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
     private static extern bool DnsFlushResolverCache();

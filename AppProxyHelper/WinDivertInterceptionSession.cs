@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 
@@ -17,20 +18,29 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
     private readonly AppLogger _logger;
     private readonly TransparentConnectionTable _connections;
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly object _injectSync = new();
     private WinDivertNative? _native;
     private WinDivertHandle? _networkHandle;
+    private WinDivertHandle? _ipv6NetworkHandle;
+    private WinDivertHandle? _injectHandle;
     private WinDivertHandle? _flowHandle;
     private WinDivertHandle? _socketHandle;
     private WinDivertHandle? _socketBlockHandle;
     private TransparentTcpProxyServer? _tcpProxy;
     private TransparentUdpProxyServer? _udpProxy;
     private Task? _networkTask;
+    private Task? _ipv6NetworkTask;
     private Task? _flowTask;
     private Task? _socketTask;
     private Task? _socketBlockTask;
     private CancellationTokenRegistration _externalCancellationRegistration;
+    private IntPtr _injectBuffer;
+    private int _injectBufferCapacity;
     private int _networkRewriteErrorCount;
+    private int _networkSendErrorCount;
     private int _socketBlockedUdp443Count;
+    private int _socketBlockedIPv6Count;
+    private int _udpInjectErrorCount;
 
     public WinDivertInterceptionSession(LoadedConfig loadedConfig, AppLogger logger)
     {
@@ -41,7 +51,8 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
             logger,
             _config.TrackChildProcesses,
             _config.ExcludedChildProcessNames,
-            loadedConfig.Value.TargetProcessNames);
+            loadedConfig.Value.TargetProcessNames,
+            _config.TargetExecutablePathSuffix);
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -66,7 +77,7 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
         if (driverPath is null)
         {
             throw new FileNotFoundException(
-                "找不到 WinDivert.dll。请把 WinDivert.dll 和 WinDivert64.sys/WinDivert32.sys 放到程序目录根目录，或重新运行 build-exe.bat 自动打包。",
+                "找不到 WinDivert.dll。请确保 WinDivert.dll 和 WinDivert64.sys/WinDivert32.sys 位于程序目录或 EasyProxy 驱动缓存目录。",
                 configuredDriverPath);
         }
 
@@ -78,19 +89,30 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
         }
 
         _logger.Info($"Transparent 模式启动: provider=WinDivert, driverPath={driverPath}");
-        _logger.Info($"透明转发监听点: {redirectAddress}:{_config.RedirectListenPort}");
         if (_config.BlockQuicUdp443)
         {
             _logger.Info("已启用目标进程 UDP/443 阻断；Chromium/Electron QUIC 将被迫回落到 TCP。");
         }
 
+        if (_config.BlockTargetIPv6)
+        {
+            _logger.Info("已启用目标进程非回环 IPv6 阻断；目标连接将回落到被代理的 IPv4。");
+        }
+
         _native = new WinDivertNative(driverPath);
         var captureUdpTraffic = _config.CaptureUdp || _config.BlockQuicUdp443;
         var transportFilter = captureUdpTraffic ? "(tcp or udp)" : "tcp";
-        var networkFilter = $"outbound and ip and {transportFilter} and !impostor";
+        // Do not exclude impostor packets: third-party WFP stream/firewall drivers (e.g. Huorong hrwfpdrv.sys)
+        // re-inject inspected TLS/data packets, causing WinDivert to mark them Impostor=1. Excluding !impostor
+        // drops ClientHello/ServerHello payload packets while still intercepting SYN/ACK.
+        var networkFilter = $"outbound and ip and {transportFilter}";
         OpenWinDivertHandles(transportFilter, networkFilter);
 
         ConfigureQueue(_networkHandle ?? throw new InvalidOperationException("WinDivert network 句柄未打开。"));
+        if (_ipv6NetworkHandle is not null)
+        {
+            ConfigureQueue(_ipv6NetworkHandle);
+        }
 
         _tcpProxy = new TransparentTcpProxyServer(
             redirectAddress,
@@ -100,15 +122,15 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
             _config,
             _logger);
         _tcpProxy.StartAsync(cancellationToken).GetAwaiter().GetResult();
+        _logger.Info($"透明转发监听点: {redirectAddress}:{_tcpProxy.ListenPort}");
 
         if (_config.CaptureUdp)
         {
             _udpProxy = new TransparentUdpProxyServer(
-                redirectAddress,
                 proxy,
-                _connections,
                 _config,
-                _logger);
+                _logger,
+                InjectInboundIPv4UdpPacket);
             _udpProxy.StartAsync(cancellationToken).GetAwaiter().GetResult();
         }
 
@@ -121,18 +143,27 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
         }
 
         var token = _disposeCts.Token;
+        IPAddress? proxyBypassAddress = IPAddress.TryParse(proxy.Host.Trim('[', ']'), out var parsedProxyIp)
+            && parsedProxyIp.AddressFamily == AddressFamily.InterNetwork
+            ? parsedProxyIp
+            : null;
         var rewriter = new WinDivertPacketRewriter(
             _connections,
             redirectAddress,
-            _config.RedirectListenPort,
+            _tcpProxy.ListenPort,
             _udpProxy,
             _config.BlockQuicUdp443,
-            _logger);
+            _logger,
+            proxyBypassAddress);
 
         _flowTask = Task.Run(() => PumpFlowAsync(token), CancellationToken.None);
         _socketTask = Task.Run(() => PumpSocketAsync(token), CancellationToken.None);
         _socketBlockTask = Task.Run(() => PumpSocketBlockAsync(token), CancellationToken.None);
         _networkTask = Task.Run(() => PumpNetworkAsync(rewriter, token), CancellationToken.None);
+        if (_ipv6NetworkHandle is not null)
+        {
+            _ipv6NetworkTask = Task.Run(() => PumpIPv6NetworkAsync(rewriter, token), CancellationToken.None);
+        }
 
         var protocols = captureUdpTraffic ? "IPv4 TCP/UDP" : "IPv4 TCP";
         _logger.Info($"WinDivert 透明拦截已启动。当前实现支持目标进程 {protocols} 透明代理。");
@@ -168,7 +199,7 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
         }
 
         OpenWinDivertHandlesCore(transportFilter, networkFilter, 0);
-        _logger.Info("已使用应用目录自带 WinDivert 驱动。");
+        _logger.Info("已使用应用目录自带驱动。");
     }
 
     private void OpenWinDivertHandlesCore(string transportFilter, string networkFilter, ulong extraFlags)
@@ -189,6 +220,17 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
             _flowHandle = _native.Open(transportFilter, WinDivertLayer.Flow, (short)_config.WinDivertPriority, classificationFlags);
             _socketHandle = _native.Open(transportFilter, WinDivertLayer.Socket, SocketObservePriority(), classificationFlags);
             _networkHandle = _native.Open(networkFilter, WinDivertLayer.Network, (short)_config.WinDivertPriority, extraFlags);
+
+            if (_config.BlockTargetIPv6)
+            {
+                var ipv6Filter = $"outbound and ipv6 and {transportFilter} and !loopback";
+                _ipv6NetworkHandle = _native.Open(ipv6Filter, WinDivertLayer.Network, IPv6NetworkPriority(), extraFlags);
+            }
+
+            if (_config.CaptureUdp)
+            {
+                _injectHandle = _native.Open("false", WinDivertLayer.Network, 0, WinDivertFlags.SendOnly | extraFlags);
+            }
         }
         catch
         {
@@ -200,10 +242,14 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
     private void DisposeWinDivertHandles()
     {
         _networkHandle?.Dispose();
+        _ipv6NetworkHandle?.Dispose();
+        _injectHandle?.Dispose();
         _flowHandle?.Dispose();
         _socketHandle?.Dispose();
         _socketBlockHandle?.Dispose();
         _networkHandle = null;
+        _ipv6NetworkHandle = null;
+        _injectHandle = null;
         _flowHandle = null;
         _socketHandle = null;
         _socketBlockHandle = null;
@@ -218,10 +264,13 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
     {
         _disposeCts.Cancel();
         _networkHandle?.Shutdown();
+        _ipv6NetworkHandle?.Shutdown();
+        _injectHandle?.Shutdown();
         _flowHandle?.Shutdown();
         _socketHandle?.Shutdown();
         _socketBlockHandle?.Shutdown();
         _networkHandle?.Dispose();
+        _ipv6NetworkHandle?.Dispose();
         _flowHandle?.Dispose();
         _socketHandle?.Dispose();
         _socketBlockHandle?.Dispose();
@@ -236,8 +285,21 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
             await _udpProxy.DisposeAsync();
         }
 
+        lock (_injectSync)
+        {
+            _injectHandle?.Dispose();
+            _injectHandle = null;
+            if (_injectBuffer != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_injectBuffer);
+                _injectBuffer = IntPtr.Zero;
+                _injectBufferCapacity = 0;
+            }
+        }
+
         var pumpsStopped = true;
         pumpsStopped &= await WaitForPumpAsync(_networkTask, "network");
+        pumpsStopped &= await WaitForPumpAsync(_ipv6NetworkTask, "ipv6-network");
         pumpsStopped &= await WaitForPumpAsync(_flowTask, "flow");
         pumpsStopped &= await WaitForPumpAsync(_socketTask, "socket");
         pumpsStopped &= await WaitForPumpAsync(_socketBlockTask, "socket-block");
@@ -251,6 +313,68 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
         else
         {
             _logger.Warn("WinDivert 后台接收任务停止超时，已返回界面控制权；相关原生资源将由进程退出时回收。");
+        }
+    }
+
+    private void InjectInboundIPv4UdpPacket(
+        IPAddress remoteAddress,
+        ushort remotePort,
+        IPAddress localAddress,
+        ushort localPort,
+        uint ifIdx,
+        uint subIfIdx,
+        ReadOnlyMemory<byte> payload)
+    {
+        if (_disposeCts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var packetBytes = IPv4UdpPacket.Build(remoteAddress, remotePort, localAddress, localPort, payload.Span);
+        lock (_injectSync)
+        {
+            if (_native is null || _injectHandle is null || _disposeCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (packetBytes.Length > _injectBufferCapacity)
+            {
+                if (_injectBuffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(_injectBuffer);
+                }
+
+                _injectBufferCapacity = Math.Max(packetBytes.Length, 4096);
+                _injectBuffer = Marshal.AllocHGlobal(_injectBufferCapacity);
+            }
+
+            Marshal.Copy(packetBytes, 0, _injectBuffer, packetBytes.Length);
+            var address = new WinDivertAddress();
+            address.SetOutbound(false);
+            address.SetLoopback(false);
+            address.SetImpostor(false);
+            address.Data.Network.IfIdx = ifIdx;
+            address.Data.Network.SubIfIdx = subIfIdx;
+
+            if (!_native.CalcChecksums(_injectBuffer, (uint)packetBytes.Length, ref address))
+            {
+                if (Interlocked.Increment(ref _udpInjectErrorCount) <= 10)
+                {
+                    _logger.Warn($"WinDivert UDP 入站校验和计算失败: {LastWin32ErrorText()}");
+                }
+
+                return;
+            }
+
+            if (!_native.Send(_injectHandle, _injectBuffer, (uint)packetBytes.Length, out _, ref address))
+            {
+                if (!ShouldStopAfterNativeFailure(_disposeCts.Token)
+                    && Interlocked.Increment(ref _udpInjectErrorCount) <= 10)
+                {
+                    _logger.Warn($"WinDivert UDP 入站注入失败: {LastWin32ErrorText()}");
+                }
+            }
         }
     }
 
@@ -317,7 +441,63 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
                 if (!_native.Send(_networkHandle, packet, recvLen, out _, ref address)
                     && !ShouldStopAfterNativeFailure(cancellationToken))
                 {
-                    _logger.Warn($"WinDivert network 发送失败: {LastWin32ErrorText()}");
+                    var sendErrors = Interlocked.Increment(ref _networkSendErrorCount);
+                    if (sendErrors <= 20 || sendErrors % 100 == 0)
+                    {
+                        _logger.Warn($"WinDivert network 发送失败 (count={sendErrors}, impostor={address.Impostor}, outbound={address.Outbound}): {LastWin32ErrorText()}");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(packet);
+            await Task.CompletedTask;
+        }
+    }
+
+    private async Task PumpIPv6NetworkAsync(WinDivertPacketRewriter rewriter, CancellationToken cancellationToken)
+    {
+        if (_native is null || _ipv6NetworkHandle is null)
+        {
+            return;
+        }
+
+        var packetBufferSize = _config.PacketBufferSize is > 0 ? _config.PacketBufferSize : DefaultPacketBufferSize;
+        var managedBuffer = new byte[packetBufferSize];
+        var packet = Marshal.AllocHGlobal(packetBufferSize);
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var address = new WinDivertAddress();
+                if (!_native.Receive(_ipv6NetworkHandle, packet, (uint)packetBufferSize, out var recvLen, ref address))
+                {
+                    if (ShouldStopAfterNativeFailure(cancellationToken))
+                    {
+                        return;
+                    }
+
+                    _logger.Warn($"WinDivert ipv6-network 接收失败: {LastWin32ErrorText()}");
+                    continue;
+                }
+
+                if (recvLen == 0)
+                {
+                    continue;
+                }
+
+                Marshal.Copy(packet, managedBuffer, 0, (int)recvLen);
+                if (rewriter.ShouldDropTrackedIPv6(managedBuffer, (int)recvLen, address))
+                {
+                    continue;
+                }
+
+                if (!_native.Send(_ipv6NetworkHandle, packet, recvLen, out _, ref address)
+                    && !ShouldStopAfterNativeFailure(cancellationToken))
+                {
+                    _logger.Warn($"WinDivert ipv6-network 放行失败: {LastWin32ErrorText()}");
                 }
             }
         }
@@ -383,6 +563,12 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
                 continue;
             }
 
+            if (ShouldBlockTargetIPv6Socket(address))
+            {
+                LogBlockedIPv6Socket(address);
+                continue;
+            }
+
             if (!_native.Send(_socketBlockHandle, IntPtr.Zero, 0, out _, ref address)
                 && !ShouldStopAfterNativeFailure(cancellationToken))
             {
@@ -438,12 +624,16 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
 
     internal static string? ResolveWinDivertDriverPath(string configuredPath, string configBaseDirectory)
     {
+        var sysFileName = Environment.Is64BitProcess ? "WinDivert64.sys" : "WinDivert32.sys";
         foreach (var candidate in GetWinDivertDriverCandidates(configuredPath, configBaseDirectory))
         {
             try
             {
                 var fullPath = Path.GetFullPath(candidate);
-                if (File.Exists(fullPath))
+                var directory = Path.GetDirectoryName(fullPath);
+                if (File.Exists(fullPath)
+                    && directory is not null
+                    && File.Exists(Path.Combine(directory, sysFileName)))
                 {
                     return fullPath;
                 }
@@ -459,18 +649,44 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
 
     private static IEnumerable<string> GetWinDivertDriverCandidates(string configuredPath, string configBaseDirectory)
     {
-        yield return PathResolver.Resolve(configuredPath, configBaseDirectory);
+        var arch = Environment.Is64BitProcess ? "x64" : "x86";
+        if (!string.IsNullOrWhiteSpace(configuredPath))
+        {
+            yield return PathResolver.Resolve(configuredPath, configBaseDirectory);
+        }
 
-        if (!Path.IsPathFullyQualified(configuredPath))
+        var localCacheDir = GetUserWinDivertCacheDirectory();
+        yield return Path.Combine(localCacheDir, "WinDivert.dll");
+
+        if (!string.IsNullOrWhiteSpace(configuredPath) && !Path.IsPathFullyQualified(configuredPath))
         {
             yield return Path.Combine(AppContext.BaseDirectory, configuredPath);
             yield return Path.Combine(Directory.GetCurrentDirectory(), configuredPath);
         }
 
+        yield return Path.Combine(AppContext.BaseDirectory, "drivers", arch, "WinDivert.dll");
         yield return Path.Combine(AppContext.BaseDirectory, "drivers", "WinDivert.dll");
         yield return Path.Combine(AppContext.BaseDirectory, "WinDivert.dll");
+        yield return Path.Combine(Directory.GetCurrentDirectory(), "drivers", arch, "WinDivert.dll");
         yield return Path.Combine(Directory.GetCurrentDirectory(), "drivers", "WinDivert.dll");
         yield return Path.Combine(Directory.GetCurrentDirectory(), "WinDivert.dll");
+
+        // Development checkout cache (.appdata\windivert\WinDivert-2.2.2-A\<arch>)
+        foreach (var root in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+        {
+            var current = new DirectoryInfo(root);
+            for (var depth = 0; depth < 6 && current is not null; depth++, current = current.Parent)
+            {
+                yield return Path.Combine(current.FullName, ".appdata", "windivert", "WinDivert-2.2.2-A", arch, "WinDivert.dll");
+            }
+        }
+    }
+
+    internal static string GetUserWinDivertCacheDirectory()
+    {
+        var arch = Environment.Is64BitProcess ? "x64" : "x86";
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(localAppData, "EasyProxy", "WinDivert", arch);
     }
 
     private void TrySetParam(WinDivertHandle handle, WinDivertParam param, ulong value)
@@ -512,6 +728,31 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
             && _connections.IsTargetProcess(socket.ProcessId);
     }
 
+    private bool ShouldBlockTargetIPv6Socket(WinDivertAddress address)
+    {
+        if (!_config.BlockTargetIPv6 || !address.IPv6 || address.Event != WinDivertEvent.SocketConnect)
+        {
+            return false;
+        }
+
+        var socket = address.Data.Socket;
+        if (socket.Protocol is not (IpProtocols.Tcp or IpProtocols.Udp))
+        {
+            return false;
+        }
+
+        if (TransparentConnectionTable.IsLoopbackIPv6Address(
+                socket.RemoteAddr0,
+                socket.RemoteAddr1,
+                socket.RemoteAddr2,
+                socket.RemoteAddr3))
+        {
+            return false;
+        }
+
+        return _connections.IsTargetProcess(socket.ProcessId);
+    }
+
     private void LogBlockedUdp443Socket(WinDivertAddress address)
     {
         var socket = address.Data.Socket;
@@ -532,6 +773,19 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
         }
     }
 
+    private void LogBlockedIPv6Socket(WinDivertAddress address)
+    {
+        var socket = address.Data.Socket;
+        var count = Interlocked.Increment(ref _socketBlockedIPv6Count);
+        if (count <= 20 || count % 100 == 0)
+        {
+            var proto = socket.Protocol == IpProtocols.Tcp ? "TCP" : "UDP";
+            _logger.Info(
+                $"已阻断目标 IPv6 {proto} socket connect 以回落 IPv4 代理: " +
+                $"pid={socket.ProcessId}, localPort={socket.LocalPort}, remotePort={socket.RemotePort}, count={count}");
+        }
+    }
+
     private WinDivertHandle? TryOpenSocketBlockHandle(ulong extraFlags)
     {
         if (_native is null)
@@ -547,7 +801,7 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
                 WinDivertLayer.Socket,
                 SocketBlockPriority(),
                 extraFlags);
-            _logger.Info($"目标进程 UDP/443 socket 阻断句柄已启用: filter={filter}");
+            _logger.Info($"目标进程 socket 阻断句柄已启用: filter={filter}");
             return handle;
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 87)
@@ -568,7 +822,14 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
 
     private short SocketObservePriority()
     {
-        return _config.BlockQuicUdp443 && _config.WinDivertPriority > -1000
+        return (_config.BlockQuicUdp443 || _config.BlockTargetIPv6) && _config.WinDivertPriority > -1000
+            ? (short)(_config.WinDivertPriority - 1)
+            : (short)_config.WinDivertPriority;
+    }
+
+    private short IPv6NetworkPriority()
+    {
+        return _config.WinDivertPriority > -1000
             ? (short)(_config.WinDivertPriority - 1)
             : (short)_config.WinDivertPriority;
     }
@@ -617,7 +878,7 @@ internal sealed class WinDivertInterceptionSession : IInterceptionSession
             throw new InvalidOperationException($"transparent.redirectListenAddress 不是有效 IP 地址: {value}");
         }
 
-        if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        if (address.AddressFamily != AddressFamily.InterNetwork)
         {
             throw new InvalidOperationException("当前 WinDivert 透明代理实现只支持 IPv4 redirectListenAddress。");
         }

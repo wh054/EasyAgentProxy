@@ -544,8 +544,18 @@ internal sealed class AppProxyGuiForm : Form
         ConfigureCheck(_antigravityCheck, "Antigravity 应用");
         ConfigureCheck(_antigravityIdeCheck, "Antigravity IDE");
         ConfigureCheck(_steamCheck, "Steam（网页）");
-        var steamToolTip = new ToolTip();
-        steamToolTip.SetToolTip(_steamCheck, "仅商店、社区等网页使用所选代理；游戏下载和更新沿原下载链路。");
+        var appToolTip = new ToolTip();
+        appToolTip.SetToolTip(
+            _chatGptCheck,
+            "ChatGPT-Proxy 支持启动时选择「1. 普通应用」或「2. Skydive 模式」（仅拦截 Skydive.exe，TCP + SOCKS5 UDP，不改 Hosts）。右键可查看/诊断/手动启停 Skydive 代理。");
+        var skydiveMenu = new ContextMenuStrip();
+        skydiveMenu.Items.Add("查看 Skydive 代理状态", null, (_, _) => ShowSkydiveProxyStatus());
+        skydiveMenu.Items.Add("启动 Skydive 透明代理", null, (_, _) => StartSkydiveProxy());
+        skydiveMenu.Items.Add("诊断 Skydive 代理（TLS + UDP）", null, async (_, _) => await CheckSkydiveProxyAsync());
+        skydiveMenu.Items.Add("停止 Skydive 代理", null, async (_, _) => await StopSkydiveProxyAsync());
+        _chatGptCheck.ContextMenuStrip = skydiveMenu;
+        _chatGptCheck.Disposed += (_, _) => skydiveMenu.Dispose();
+        appToolTip.SetToolTip(_steamCheck, "仅商店、社区等网页使用所选代理；游戏下载和更新沿原下载链路。");
         var steamMenu = new ContextMenuStrip();
         steamMenu.Items.Add("查看代理状态", null, async (_, _) => await ShowSteamProxyStatusAsync());
         steamMenu.Items.Add("停止并恢复", null, async (_, _) => await StopSteamProxyAsync());
@@ -553,7 +563,7 @@ internal sealed class AppProxyGuiForm : Form
         _steamCheck.Disposed += (_, _) =>
         {
             steamMenu.Dispose();
-            steamToolTip.Dispose();
+            appToolTip.Dispose();
         };
 
         checkTable.Controls.Add(_chatGptCheck, 0, 0);
@@ -1076,8 +1086,7 @@ internal sealed class AppProxyGuiForm : Form
                 if (cb.Checked && cb.Tag is TargetApplicationPreset app)
                 {
                     scripts.AddRange(ProxyLauncherScriptGenerator.CreateScripts(
-                        app.ExecutablePath,
-                        app.Name,
+                        app,
                         proxyUri,
                         configPath: fullConfigPath));
                 }
@@ -1135,6 +1144,72 @@ internal sealed class AppProxyGuiForm : Form
             AppendLog("Steam 网页代理已停止，Hosts 和临时配置已恢复；CA 保留供下次复用，可手动移除。");
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "停止 Steam 代理失败", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    }
+
+    private void ShowSkydiveProxyStatus()
+    {
+        try
+        {
+            var proxyUri = _proxyUriText.Text.Trim();
+            var summary = SkydiveSession.GetStatusSummary(string.IsNullOrWhiteSpace(proxyUri) ? null : proxyUri);
+            MessageBox.Show(this, summary, "Skydive 代理状态", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "查看 Skydive 状态失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void StartSkydiveProxy()
+    {
+        try
+        {
+            var proxyUri = _proxyUriText.Text.Trim();
+            SkydiveSession.StartDetachedManualSession(string.IsNullOrWhiteSpace(proxyUri) ? null : proxyUri);
+            SetStatus("已请求启动 Skydive 进程级透明代理（请在 UAC 提示中确认）。");
+            AppendLog("已发起 Skydive 透明代理启动请求（仅拦截 Skydive.exe，不修改系统 Hosts）。");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "启动 Skydive 代理失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private async Task CheckSkydiveProxyAsync()
+    {
+        try
+        {
+            var proxyUri = _proxyUriText.Text.Trim();
+            var (resolvedProxy, _) = LauncherProfileStore.ResolveProxyConfig(string.IsNullOrWhiteSpace(proxyUri) ? null : proxyUri);
+            SetStatus("正在诊断 Skydive 代理（TLS + SOCKS5 UDP）...");
+            var logDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "EasyProxy",
+                "logs");
+            using var logger = AppLogger.CreateForLaunch(logDirectory);
+            logger.MessageWritten += (_, line) => AppendLog(line);
+            var exitCode = await Task.Run(() => SkydiveSession.CheckAsync(resolvedProxy, logger));
+            SetStatus(exitCode == 0 ? "Skydive 代理诊断通过。" : "Skydive 代理诊断发现异常，请查看动态日志。");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Skydive 代理诊断失败: {ex.Message}");
+            SetStatus("Skydive 代理诊断失败。");
+        }
+    }
+
+    private async Task StopSkydiveProxyAsync()
+    {
+        try
+        {
+            await SkydiveSession.StopAsync();
+            SetStatus("Skydive 透明代理已停止。");
+            AppendLog("Skydive 透明代理会话已停止。");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "停止 Skydive 代理失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private void BrowseFile(TextBox target, string filter)

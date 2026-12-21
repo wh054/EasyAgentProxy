@@ -53,9 +53,12 @@ public sealed class TransparentInterceptionConfig
     public int QueueSizeBytes { get; set; } = 4 * 1024 * 1024;
     public bool CaptureUdp { get; set; }
     public bool BlockQuicUdp443 { get; set; } = true;
+    public bool BlockTargetIPv6 { get; set; }
     public bool EnableDomainSniffing { get; set; } = true;
+    public int TlsHandshakeRetryCount { get; set; }
     public int UdpIdleTimeoutMs { get; set; } = 60000;
     public bool TrackChildProcesses { get; set; } = true;
+    public string? TargetExecutablePathSuffix { get; set; }
     public string[] ExcludedChildProcessNames { get; set; } =
     {
         "chrome.exe",

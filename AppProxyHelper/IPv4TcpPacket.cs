@@ -20,14 +20,29 @@ internal readonly struct IPv4TcpPacket
 
     public int Length { get; }
     public int IpHeaderLength { get; }
+    public int TcpHeaderLength => (_buffer[_tcpOffset + 12] >> 4) * 4;
+    public int PayloadLength => Math.Max(0, Length - IpHeaderLength - TcpHeaderLength);
+    public byte Flags => _buffer[_tcpOffset + 13];
     public IPAddress SourceAddress => new(_buffer.AsSpan(12, 4));
     public IPAddress DestinationAddress => new(_buffer.AsSpan(16, 4));
     public ushort SourcePort => ReadUInt16(_tcpOffset);
     public ushort DestinationPort => ReadUInt16(_tcpOffset + 2);
-    public bool IsSyn => (_buffer[_tcpOffset + 13] & 0x02) != 0;
-    public bool IsAck => (_buffer[_tcpOffset + 13] & 0x10) != 0;
-    public bool IsFinOrRst => (_buffer[_tcpOffset + 13] & 0x05) != 0;
+    public bool IsSyn => (Flags & 0x02) != 0;
+    public bool IsAck => (Flags & 0x10) != 0;
+    public bool IsFinOrRst => (Flags & 0x05) != 0;
     public bool IsInitialSyn => IsSyn && !IsAck;
+
+    public string FormatFlags()
+    {
+        Span<char> parts = stackalloc char[6];
+        var n = 0;
+        if ((Flags & 0x02) != 0) parts[n++] = 'S';
+        if ((Flags & 0x10) != 0) parts[n++] = 'A';
+        if ((Flags & 0x08) != 0) parts[n++] = 'P';
+        if ((Flags & 0x01) != 0) parts[n++] = 'F';
+        if ((Flags & 0x04) != 0) parts[n++] = 'R';
+        return n == 0 ? "-" : new string(parts[..n]);
+    }
 
     public static bool TryParse(byte[] buffer, int length, out IPv4TcpPacket packet)
     {

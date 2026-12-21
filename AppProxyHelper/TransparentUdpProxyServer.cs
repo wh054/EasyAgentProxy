@@ -1,33 +1,47 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading.Channels;
 
 namespace AppProxyHelper;
 
+internal delegate void InboundIPv4UdpInjector(
+    IPAddress remoteAddress,
+    ushort remotePort,
+    IPAddress localAddress,
+    ushort localPort,
+    uint ifIdx,
+    uint subIfIdx,
+    ReadOnlyMemory<byte> payload);
+
+/// <summary>
+/// Per-local-UDP-port shared SOCKS5 UDP ASSOCIATE forwarder with direct WinDivert inbound packet injection.
+/// Sharing one SOCKS5 UDP association per local socket preserves Cone NAT mapping across multiple WebRTC
+/// STUN/TURN/ICE peer destinations and avoids loopback bounce sockets.
+/// </summary>
 internal sealed class TransparentUdpProxyServer : IAsyncDisposable
 {
-    private readonly IPAddress _listenAddress;
     private readonly ProxyEndpoint _proxy;
-    private readonly TransparentConnectionTable _connections;
     private readonly TransparentInterceptionConfig _config;
     private readonly AppLogger _logger;
-    private readonly Dictionary<UdpOriginalKey, TransparentUdpRelay> _relays = new();
+    private readonly InboundIPv4UdpInjector _injectInboundPacket;
+    private readonly Dictionary<UdpLocalEndpointKey, SharedSocks5UdpAssociation> _associations = new();
     private readonly object _sync = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private Task? _cleanupTask;
+    private bool _disposed;
 
     public TransparentUdpProxyServer(
-        IPAddress listenAddress,
         ProxyEndpoint proxy,
-        TransparentConnectionTable connections,
         TransparentInterceptionConfig config,
-        AppLogger logger)
+        AppLogger logger,
+        InboundIPv4UdpInjector injectInboundPacket)
     {
-        _listenAddress = listenAddress;
         _proxy = proxy;
-        _connections = connections;
         _config = config;
         _logger = logger;
+        _injectInboundPacket = injectInboundPacket;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -38,78 +52,75 @@ internal sealed class TransparentUdpProxyServer : IAsyncDisposable
         }
 
         _cleanupTask = Task.Run(() => CleanupLoopAsync(_disposeCts.Token), CancellationToken.None);
-        _logger.Info("透明 UDP relay 已启用，UDP 将通过 SOCKS5 UDP ASSOCIATE 转发。");
+        _logger.Info("透明 UDP relay 已启用，按本地端口复用 SOCKS5 UDP ASSOCIATE 转发。");
         return Task.CompletedTask;
     }
 
-    public bool TryGetOrCreateRelayPort(OriginalConnection original, out ushort relayPort)
+    public bool TryForwardOutboundPacket(OriginalConnection original, ReadOnlySpan<byte> payload)
     {
-        if (_connections.TryGetUdpRelayPort(original, out relayPort))
+        if (_disposed)
         {
-            return true;
+            return false;
         }
 
+        var key = new UdpLocalEndpointKey(original.LocalAddress, original.LocalPort);
+        SharedSocks5UdpAssociation association;
         lock (_sync)
         {
-            if (_connections.TryGetUdpRelayPort(original, out relayPort))
+            if (_disposed)
             {
-                return true;
-            }
-
-            var key = UdpOriginalKey.From(original);
-            if (_relays.TryGetValue(key, out var existing))
-            {
-                relayPort = existing.LocalPort;
-                return true;
-            }
-
-            try
-            {
-                var relay = new TransparentUdpRelay(
-                    _listenAddress,
-                    original,
-                    _proxy,
-                    _config,
-                    _logger);
-
-                _relays[key] = relay;
-                _connections.RegisterUdpRelay(original, relay.LocalPort);
-                relay.Start();
-                relayPort = relay.LocalPort;
-                return true;
-            }
-            catch (Exception ex) when (ex is SocketException or InvalidOperationException)
-            {
-                _logger.Error(
-                    $"创建透明 UDP relay 失败: local={original.LocalAddress}:{original.LocalPort}, " +
-                    $"remote={original.RemoteAddress}:{original.RemotePort}",
-                    ex);
-                relayPort = 0;
                 return false;
             }
+
+            if (!_associations.TryGetValue(key, out association!))
+            {
+                association = new SharedSocks5UdpAssociation(
+                    original.LocalAddress,
+                    original.LocalPort,
+                    original.IfIdx,
+                    original.SubIfIdx,
+                    _proxy,
+                    _config,
+                    _logger,
+                    _injectInboundPacket);
+                _associations[key] = association;
+                association.Start();
+            }
         }
+
+        association.EnqueueOutbound(
+            original.RemoteAddress,
+            original.RemotePort,
+            original.IfIdx,
+            original.SubIfIdx,
+            payload);
+        return true;
     }
 
     public async ValueTask DisposeAsync()
     {
-        _disposeCts.Cancel();
+        SharedSocks5UdpAssociation[] associations;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
 
+            _disposed = true;
+            associations = _associations.Values.ToArray();
+            _associations.Clear();
+        }
+
+        _disposeCts.Cancel();
         if (_cleanupTask is not null)
         {
             await IgnoreExpectedAsync(_cleanupTask);
         }
 
-        TransparentUdpRelay[] relays;
-        lock (_sync)
+        foreach (var association in associations)
         {
-            relays = _relays.Values.ToArray();
-            _relays.Clear();
-        }
-
-        foreach (var relay in relays)
-        {
-            _connections.ReleaseUdpRelay(relay.Original, relay.LocalPort);
-            await relay.DisposeAsync();
+            await association.DisposeAsync();
         }
 
         _disposeCts.Dispose();
@@ -132,30 +143,46 @@ internal sealed class TransparentUdpProxyServer : IAsyncDisposable
             }
 
             var now = DateTimeOffset.UtcNow;
-            var idle = new List<TransparentUdpRelay>();
+            var idle = new List<SharedSocks5UdpAssociation>();
             lock (_sync)
             {
-                foreach (var pair in _relays.ToArray())
+                foreach (var pair in _associations.ToArray())
                 {
                     if (!pair.Value.IsIdle(now, timeout))
                     {
                         continue;
                     }
 
-                    _relays.Remove(pair.Key);
+                    _associations.Remove(pair.Key);
                     idle.Add(pair.Value);
                 }
             }
 
-            foreach (var relay in idle)
+            foreach (var association in idle)
             {
-                _connections.ReleaseUdpRelay(relay.Original, relay.LocalPort);
-                await relay.DisposeAsync();
-                _logger.Debug(
-                    $"透明 UDP relay 空闲释放: local={relay.Original.LocalAddress}:{relay.Original.LocalPort}, " +
-                    $"remote={relay.Original.RemoteAddress}:{relay.Original.RemotePort}, relayPort={relay.LocalPort}");
+                await association.DisposeAsync();
             }
         }
+    }
+
+    internal static byte[] BuildSocks5UdpPacket(IPAddress destinationAddress, ushort destinationPort, ReadOnlySpan<byte> payload)
+    {
+        return SharedSocks5UdpAssociation.BuildSocks5UdpPacket(destinationAddress, destinationPort, payload);
+    }
+
+    internal static bool TryParseSocks5UdpPacket(
+        byte[] packet,
+        out IPAddress remoteAddress,
+        out ushort remotePort,
+        out int payloadOffset,
+        out int payloadLength)
+    {
+        return SharedSocks5UdpAssociation.TryParseSocks5UdpPacket(
+            packet,
+            out remoteAddress,
+            out remotePort,
+            out payloadOffset,
+            out payloadLength);
     }
 
     private static async Task IgnoreExpectedAsync(Task task)
@@ -173,7 +200,7 @@ internal sealed class TransparentUdpProxyServer : IAsyncDisposable
     }
 }
 
-internal sealed class TransparentUdpRelay : IAsyncDisposable
+internal sealed class SharedSocks5UdpAssociation : IAsyncDisposable
 {
     private const byte Socks5Version = 0x05;
     private const byte Socks5CommandUdpAssociate = 0x03;
@@ -181,46 +208,77 @@ internal sealed class TransparentUdpRelay : IAsyncDisposable
     private const byte Socks5AddressTypeDomain = 0x03;
     private const byte Socks5AddressTypeIPv6 = 0x04;
 
-    private readonly IPAddress _listenAddress;
+    private readonly IPAddress _localAddress;
+    private readonly ushort _localPort;
     private readonly ProxyEndpoint _proxy;
     private readonly TransparentInterceptionConfig _config;
     private readonly AppLogger _logger;
-    private readonly UdpClient _localSocket;
+    private readonly InboundIPv4UdpInjector _injectInboundPacket;
+    private readonly Channel<OutboundUdpDatagram> _outboundChannel = Channel.CreateBounded<OutboundUdpDatagram>(
+        new BoundedChannelOptions(512)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
+    private readonly ConcurrentDictionary<string, byte> _loggedOutboundPeers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _loggedInboundPeers = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly SemaphoreSlim _associationLock = new(1, 1);
-    private readonly object _clientSync = new();
+
+    private uint _ifIdx;
+    private uint _subIfIdx;
     private TcpClient? _controlClient;
     private Stream? _controlStream;
     private UdpClient? _proxySocket;
     private IPEndPoint? _socksRelayEndpoint;
-    private IPEndPoint? _lastClientEndpoint;
-    private Task? _localReceiveTask;
+    private Task? _sendLoopTask;
     private Task? _proxyReceiveTask;
+    private Task? _controlMonitorTask;
     private long _lastActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    private long _sentPackets;
+    private long _sentBytes;
+    private long _receivedPackets;
+    private long _receivedBytes;
+    private int _errorLogCount;
     private bool _disposed;
 
-    public TransparentUdpRelay(
-        IPAddress listenAddress,
-        OriginalConnection original,
+    public SharedSocks5UdpAssociation(
+        IPAddress localAddress,
+        ushort localPort,
+        uint ifIdx,
+        uint subIfIdx,
         ProxyEndpoint proxy,
         TransparentInterceptionConfig config,
-        AppLogger logger)
+        AppLogger logger,
+        InboundIPv4UdpInjector injectInboundPacket)
     {
-        _listenAddress = listenAddress;
-        Original = original;
+        _localAddress = localAddress;
+        _localPort = localPort;
+        _ifIdx = ifIdx;
+        _subIfIdx = subIfIdx;
         _proxy = proxy;
         _config = config;
         _logger = logger;
-        _localSocket = new UdpClient(new IPEndPoint(_listenAddress, 0));
-        LocalPort = (ushort)((IPEndPoint)_localSocket.Client.LocalEndPoint!).Port;
+        _injectInboundPacket = injectInboundPacket;
     }
-
-    public OriginalConnection Original { get; }
-    public ushort LocalPort { get; }
 
     public void Start()
     {
-        _localReceiveTask = Task.Run(() => LocalReceiveLoopAsync(_disposeCts.Token), CancellationToken.None);
+        _sendLoopTask = Task.Run(() => SendLoopAsync(_disposeCts.Token), CancellationToken.None);
+    }
+
+    public void EnqueueOutbound(
+        IPAddress remoteAddress,
+        ushort remotePort,
+        uint ifIdx,
+        uint subIfIdx,
+        ReadOnlySpan<byte> payload)
+    {
+        Touch();
+        Volatile.Write(ref _ifIdx, ifIdx);
+        Volatile.Write(ref _subIfIdx, subIfIdx);
+        _outboundChannel.Writer.TryWrite(new OutboundUdpDatagram(remoteAddress, remotePort, payload.ToArray()));
     }
 
     public bool IsIdle(DateTimeOffset now, TimeSpan timeout)
@@ -237,27 +295,83 @@ internal sealed class TransparentUdpRelay : IAsyncDisposable
         }
 
         _disposed = true;
+        _outboundChannel.Writer.TryComplete();
         _disposeCts.Cancel();
-        _localSocket.Dispose();
-        _proxySocket?.Dispose();
-        _controlStream?.Dispose();
-        _controlClient?.Dispose();
+        ResetSocksAssociation();
 
-        await IgnoreExpectedAsync(_localReceiveTask);
+        await IgnoreExpectedAsync(_sendLoopTask);
         await IgnoreExpectedAsync(_proxyReceiveTask);
+        await IgnoreExpectedAsync(_controlMonitorTask);
+
+        var sentPackets = Interlocked.Read(ref _sentPackets);
+        var sentBytes = Interlocked.Read(ref _sentBytes);
+        var recvPackets = Interlocked.Read(ref _receivedPackets);
+        var recvBytes = Interlocked.Read(ref _receivedBytes);
+        if (sentPackets > 0 || recvPackets > 0)
+        {
+            _logger.Info(
+                $"透明 UDP 会话结束: local={_localAddress}:{_localPort}, " +
+                $"peers={_loggedOutboundPeers.Count}, sent={sentPackets}({sentBytes}B), " +
+                $"recv={recvPackets}({recvBytes}B)");
+        }
 
         _associationLock.Dispose();
         _disposeCts.Dispose();
     }
 
-    private async Task LocalReceiveLoopAsync(CancellationToken cancellationToken)
+    private async Task SendLoopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var datagram in _outboundChannel.Reader.ReadAllAsync(cancellationToken))
+            {
+                Touch();
+                var peerKey = $"{datagram.RemoteAddress}:{datagram.RemotePort}";
+                if (_loggedOutboundPeers.TryAdd(peerKey, 0))
+                {
+                    _logger.Info(
+                        $"透明 UDP 出站: local={_localAddress}:{_localPort} -> {peerKey}, " +
+                        $"bytes={datagram.Payload.Length}");
+                }
+
+                try
+                {
+                    var (proxySocket, relayEndpoint) = await EnsureSocksUdpAssociationAsync(cancellationToken);
+                    var packet = BuildSocks5UdpPacket(datagram.RemoteAddress, datagram.RemotePort, datagram.Payload);
+                    await proxySocket.SendAsync(packet, packet.Length, relayEndpoint).WaitAsync(cancellationToken);
+                    Interlocked.Increment(ref _sentPackets);
+                    Interlocked.Add(ref _sentBytes, datagram.Payload.Length);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex) when (ex is SocketException or IOException or InvalidOperationException or TimeoutException or ObjectDisposedException)
+                {
+                    if (Interlocked.Increment(ref _errorLogCount) <= 10)
+                    {
+                        _logger.Error(
+                            $"透明 UDP 转发失败: local={_localAddress}:{_localPort} -> {peerKey}",
+                            ex);
+                    }
+
+                    ResetSocksAssociation();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task ProxyReceiveLoopAsync(UdpClient proxySocket, CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
             UdpReceiveResult received;
             try
             {
-                received = await _localSocket.ReceiveAsync(cancellationToken);
+                received = await proxySocket.ReceiveAsync(cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -267,156 +381,179 @@ internal sealed class TransparentUdpRelay : IAsyncDisposable
             {
                 return;
             }
-            catch (SocketException ex) when (cancellationToken.IsCancellationRequested)
+            catch (SocketException ex)
             {
-                _logger.Debug($"透明 UDP relay 停止接收本地包: {ex.SocketErrorCode}");
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    _logger.Debug($"透明 UDP 接收 SOCKS5 回包结束: localPort={_localPort}, {ex.SocketErrorCode}");
+                }
+
                 return;
             }
 
             Touch();
-            lock (_clientSync)
+            if (!TryParseSocks5UdpPacket(
+                    received.Buffer,
+                    out var remoteAddress,
+                    out var remotePort,
+                    out var payloadOffset,
+                    out var payloadLength))
             {
-                _lastClientEndpoint = new IPEndPoint(_listenAddress, received.RemoteEndPoint.Port);
+                _logger.Warn($"收到无效 SOCKS5 UDP 回包，已丢弃: localPort={_localPort}, bytes={received.Buffer.Length}");
+                continue;
             }
+
+            if (remoteAddress.AddressFamily != AddressFamily.InterNetwork)
+            {
+                if (remoteAddress.IsIPv4MappedToIPv6)
+                {
+                    remoteAddress = remoteAddress.MapToIPv4();
+                }
+                else
+                {
+                    _logger.Debug($"忽略非 IPv4 SOCKS5 UDP 回包: localPort={_localPort}, remote={remoteAddress}:{remotePort}");
+                    continue;
+                }
+            }
+
+            var peerKey = $"{remoteAddress}:{remotePort}";
+            if (_loggedInboundPeers.TryAdd(peerKey, 0))
+            {
+                _logger.Info(
+                    $"透明 UDP 回包: {peerKey} -> local={_localAddress}:{_localPort}, bytes={payloadLength}");
+            }
+
+            Interlocked.Increment(ref _receivedPackets);
+            Interlocked.Add(ref _receivedBytes, payloadLength);
 
             try
             {
-                var relayEndpoint = await EnsureSocksUdpAssociationAsync(cancellationToken);
-                var proxySocket = _proxySocket
-                    ?? throw new InvalidOperationException("SOCKS5 UDP socket 尚未初始化。");
-                var packet = BuildSocks5UdpPacket(Original.RemoteAddress, Original.RemotePort, received.Buffer);
-                await proxySocket.SendAsync(packet, packet.Length, relayEndpoint).WaitAsync(cancellationToken);
+                var ifIdx = Volatile.Read(ref _ifIdx);
+                var subIfIdx = Volatile.Read(ref _subIfIdx);
+                _injectInboundPacket(
+                    remoteAddress,
+                    remotePort,
+                    _localAddress,
+                    _localPort,
+                    ifIdx,
+                    subIfIdx,
+                    received.Buffer.AsMemory(payloadOffset, payloadLength));
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                return;
-            }
-            catch (Exception ex) when (ex is SocketException or IOException or InvalidOperationException or TimeoutException)
-            {
-                _logger.Error(
-                    $"透明 UDP 转发失败: local={Original.LocalAddress}:{Original.LocalPort}, " +
-                    $"remote={Original.RemoteAddress}:{Original.RemotePort}",
-                    ex);
-                ResetSocksAssociation();
+                if (Interlocked.Increment(ref _errorLogCount) <= 10)
+                {
+                    _logger.Error(
+                        $"注入透明 UDP 回包失败: {peerKey} -> {_localAddress}:{_localPort}",
+                        ex);
+                }
             }
         }
     }
 
-    private async Task ProxyReceiveLoopAsync(CancellationToken cancellationToken)
+    private async Task MonitorControlConnectionAsync(TcpClient controlClient, Stream controlStream, CancellationToken cancellationToken)
     {
-        if (_proxySocket is null)
+        var buffer = new byte[16];
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var read = await controlStream.ReadAsync(buffer, cancellationToken);
+                if (read == 0)
+                {
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
         {
             return;
         }
 
-        while (!cancellationToken.IsCancellationRequested)
+        if (!cancellationToken.IsCancellationRequested && ReferenceEquals(_controlClient, controlClient))
         {
-            UdpReceiveResult received;
-            try
-            {
-                received = await _proxySocket.ReceiveAsync(cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch (ObjectDisposedException)
-            {
-                return;
-            }
-            catch (SocketException ex) when (cancellationToken.IsCancellationRequested)
-            {
-                _logger.Debug($"透明 UDP relay 停止接收 SOCKS5 回包: {ex.SocketErrorCode}");
-                return;
-            }
-
-            Touch();
-            if (!TryParseSocks5UdpPacket(received.Buffer, out var payloadOffset, out var payloadLength))
-            {
-                _logger.Warn("收到无效 SOCKS5 UDP 回包，已丢弃。");
-                continue;
-            }
-
-            IPEndPoint? clientEndpoint;
-            lock (_clientSync)
-            {
-                clientEndpoint = _lastClientEndpoint;
-            }
-
-            clientEndpoint ??= new IPEndPoint(_listenAddress, Original.LocalPort);
-            var payload = received.Buffer.AsSpan(payloadOffset, payloadLength).ToArray();
-            try
-            {
-                await _localSocket.SendAsync(payload, payload.Length, clientEndpoint).WaitAsync(cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
-            {
-                _logger.Debug($"透明 UDP relay 写回目标进程失败: {ex.Message}");
-            }
+            _logger.Debug($"SOCKS5 UDP 控制连接关闭，将在下次发送时重建: localPort={_localPort}");
+            ResetSocksAssociation();
         }
     }
 
-    private async Task<IPEndPoint> EnsureSocksUdpAssociationAsync(CancellationToken cancellationToken)
+    private async Task<(UdpClient Socket, IPEndPoint RelayEndpoint)> EnsureSocksUdpAssociationAsync(CancellationToken cancellationToken)
     {
-        if (_socksRelayEndpoint is not null)
+        var existingSocket = _proxySocket;
+        var existingRelay = _socksRelayEndpoint;
+        if (existingSocket is not null && existingRelay is not null)
         {
-            return _socksRelayEndpoint;
+            return (existingSocket, existingRelay);
         }
 
         await _associationLock.WaitAsync(cancellationToken);
         try
         {
-            if (_socksRelayEndpoint is not null)
+            if (_proxySocket is not null && _socksRelayEndpoint is not null)
             {
-                return _socksRelayEndpoint;
+                return (_proxySocket, _socksRelayEndpoint);
             }
 
-            _controlClient = new TcpClient();
-            await ConnectWithTimeoutAsync(
-                _controlClient,
-                _proxy.Host,
-                _proxy.Port,
-                TimeSpan.FromMilliseconds(_config.ProxyConnectTimeoutMs),
-                cancellationToken);
-
-            _controlStream = _controlClient.GetStream();
-            await NegotiateSocks5Async(_controlStream, cancellationToken);
-
-            var request = new byte[]
+            var controlClient = new TcpClient { NoDelay = true };
+            try
             {
-                Socks5Version,
-                Socks5CommandUdpAssociate,
-                0x00,
-                Socks5AddressTypeIPv4,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00
-            };
+                await ConnectWithTimeoutAsync(
+                    controlClient,
+                    _proxy.Host.Trim('[', ']'),
+                    _proxy.Port,
+                    TimeSpan.FromMilliseconds(_config.ProxyConnectTimeoutMs),
+                    cancellationToken);
 
-            await _controlStream.WriteAsync(request, cancellationToken);
-            var relayEndpoint = await ReadSocks5ReplyEndpointAsync(_controlStream, cancellationToken);
-            if (relayEndpoint.Address.Equals(IPAddress.Any) || relayEndpoint.Address.Equals(IPAddress.IPv6Any))
-            {
-                relayEndpoint = new IPEndPoint(
-                    await ResolveProxyAddressAsync(relayEndpoint.Address.AddressFamily, cancellationToken),
-                    relayEndpoint.Port);
+                var controlStream = controlClient.GetStream();
+                await ProxyDiagnostics.NegotiateSocks5Async(controlStream, _proxy, cancellationToken);
+
+                var request = new byte[]
+                {
+                    Socks5Version,
+                    Socks5CommandUdpAssociate,
+                    0x00,
+                    Socks5AddressTypeIPv4,
+                    0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00
+                };
+
+                await controlStream.WriteAsync(request, cancellationToken);
+                var relayEndpoint = await ReadSocks5ReplyEndpointAsync(controlStream, cancellationToken);
+                if (relayEndpoint.Address.Equals(IPAddress.Any) || relayEndpoint.Address.Equals(IPAddress.IPv6Any))
+                {
+                    relayEndpoint = new IPEndPoint(
+                        await ResolveProxyAddressAsync(relayEndpoint.Address.AddressFamily, cancellationToken),
+                        relayEndpoint.Port);
+                }
+
+                var bindAddress = relayEndpoint.AddressFamily == AddressFamily.InterNetworkV6
+                    ? IPAddress.IPv6Any
+                    : IPAddress.Any;
+                var proxySocket = new UdpClient(new IPEndPoint(bindAddress, 0));
+                _controlClient = controlClient;
+                _controlStream = controlStream;
+                _proxySocket = proxySocket;
+                _socksRelayEndpoint = relayEndpoint;
+                _proxyReceiveTask = Task.Run(() => ProxyReceiveLoopAsync(proxySocket, _disposeCts.Token), CancellationToken.None);
+                _controlMonitorTask = Task.Run(() => MonitorControlConnectionAsync(controlClient, controlStream, _disposeCts.Token), CancellationToken.None);
+
+                _logger.Info(
+                    $"SOCKS5 UDP ASSOCIATE 已建立: local={_localAddress}:{_localPort}, relay={relayEndpoint}");
+
+                return (proxySocket, relayEndpoint);
             }
-
-            _proxySocket = new UdpClient(relayEndpoint.AddressFamily);
-            _socksRelayEndpoint = relayEndpoint;
-            _proxyReceiveTask = Task.Run(() => ProxyReceiveLoopAsync(_disposeCts.Token), CancellationToken.None);
-            _logger.Debug(
-                $"SOCKS5 UDP ASSOCIATE 已建立: relay={relayEndpoint}, " +
-                $"original={Original.RemoteAddress}:{Original.RemotePort}, localRelayPort={LocalPort}");
-
-            return relayEndpoint;
+            catch
+            {
+                controlClient.Dispose();
+                throw;
+            }
         }
         finally
         {
@@ -427,72 +564,12 @@ internal sealed class TransparentUdpRelay : IAsyncDisposable
     private void ResetSocksAssociation()
     {
         _socksRelayEndpoint = null;
-        _proxySocket?.Dispose();
-        _proxySocket = null;
-        _controlStream?.Dispose();
-        _controlStream = null;
-        _controlClient?.Dispose();
-        _controlClient = null;
-    }
-
-    private async Task NegotiateSocks5Async(Stream stream, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrEmpty(_proxy.UserInfo))
-        {
-            await stream.WriteAsync(new byte[] { Socks5Version, 0x01, 0x00 }, cancellationToken);
-        }
-        else
-        {
-            await stream.WriteAsync(new byte[] { Socks5Version, 0x02, 0x00, 0x02 }, cancellationToken);
-        }
-
-        var handshake = await ReadExactAsync(stream, 2, cancellationToken);
-        if (handshake[0] != Socks5Version)
-        {
-            throw new InvalidOperationException($"SOCKS5 响应版本异常: 0x{handshake[0]:X2}");
-        }
-
-        if (handshake[1] == 0xFF)
-        {
-            throw new InvalidOperationException("SOCKS5 代理拒绝所有认证方式。");
-        }
-
-        if (handshake[1] == 0x02)
-        {
-            await AuthenticateSocks5Async(stream, cancellationToken);
-        }
-        else if (handshake[1] != 0x00)
-        {
-            throw new InvalidOperationException($"SOCKS5 认证方法不支持: 0x{handshake[1]:X2}");
-        }
-    }
-
-    private async Task AuthenticateSocks5Async(Stream stream, CancellationToken cancellationToken)
-    {
-        var separatorIndex = _proxy.UserInfo.IndexOf(':');
-        var username = separatorIndex >= 0 ? _proxy.UserInfo[..separatorIndex] : _proxy.UserInfo;
-        var password = separatorIndex >= 0 ? _proxy.UserInfo[(separatorIndex + 1)..] : "";
-
-        var usernameBytes = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(username));
-        var passwordBytes = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(password));
-        if (usernameBytes.Length > 255 || passwordBytes.Length > 255)
-        {
-            throw new InvalidOperationException("SOCKS5 用户名和密码最大 255 字节。");
-        }
-
-        var request = new byte[3 + usernameBytes.Length + passwordBytes.Length];
-        request[0] = 0x01;
-        request[1] = (byte)usernameBytes.Length;
-        Buffer.BlockCopy(usernameBytes, 0, request, 2, usernameBytes.Length);
-        request[2 + usernameBytes.Length] = (byte)passwordBytes.Length;
-        Buffer.BlockCopy(passwordBytes, 0, request, 3 + usernameBytes.Length, passwordBytes.Length);
-
-        await stream.WriteAsync(request, cancellationToken);
-        var response = await ReadExactAsync(stream, 2, cancellationToken);
-        if (response[1] != 0x00)
-        {
-            throw new InvalidOperationException($"SOCKS5 用户名密码认证失败: 0x{response[1]:X2}");
-        }
+        var proxySocket = Interlocked.Exchange(ref _proxySocket, null);
+        proxySocket?.Dispose();
+        var controlStream = Interlocked.Exchange(ref _controlStream, null);
+        controlStream?.Dispose();
+        var controlClient = Interlocked.Exchange(ref _controlClient, null);
+        controlClient?.Dispose();
     }
 
     private async Task<IPEndPoint> ReadSocks5ReplyEndpointAsync(Stream stream, CancellationToken cancellationToken)
@@ -542,19 +619,20 @@ internal sealed class TransparentUdpRelay : IAsyncDisposable
         AddressFamily preferredFamily,
         CancellationToken cancellationToken)
     {
-        if (IPAddress.TryParse(_proxy.Host, out var address))
+        var host = _proxy.Host.Trim('[', ']');
+        if (IPAddress.TryParse(host, out var address))
         {
             return address;
         }
 
-        var addresses = await Dns.GetHostAddressesAsync(_proxy.Host, cancellationToken);
+        var addresses = await Dns.GetHostAddressesAsync(host, cancellationToken);
         return addresses.FirstOrDefault(item => item.AddressFamily == preferredFamily)
             ?? addresses.FirstOrDefault(item => item.AddressFamily == AddressFamily.InterNetwork)
             ?? addresses.FirstOrDefault()
             ?? throw new InvalidOperationException($"无法解析 SOCKS5 代理地址: {_proxy.Host}");
     }
 
-    private static byte[] BuildSocks5UdpPacket(IPAddress destinationAddress, ushort destinationPort, byte[] payload)
+    internal static byte[] BuildSocks5UdpPacket(IPAddress destinationAddress, ushort destinationPort, ReadOnlySpan<byte> payload)
     {
         var addressBytes = destinationAddress.GetAddressBytes();
         var addressType = addressBytes.Length switch
@@ -573,12 +651,19 @@ internal sealed class TransparentUdpRelay : IAsyncDisposable
         var portOffset = 4 + addressBytes.Length;
         packet[portOffset] = (byte)(destinationPort >> 8);
         packet[portOffset + 1] = (byte)(destinationPort & 0xFF);
-        Buffer.BlockCopy(payload, 0, packet, portOffset + 2, payload.Length);
+        payload.CopyTo(packet.AsSpan(portOffset + 2));
         return packet;
     }
 
-    private static bool TryParseSocks5UdpPacket(byte[] packet, out int payloadOffset, out int payloadLength)
+    internal static bool TryParseSocks5UdpPacket(
+        byte[] packet,
+        out IPAddress remoteAddress,
+        out ushort remotePort,
+        out int payloadOffset,
+        out int payloadLength)
     {
+        remoteAddress = IPAddress.None;
+        remotePort = 0;
         payloadOffset = 0;
         payloadLength = 0;
 
@@ -587,33 +672,36 @@ internal sealed class TransparentUdpRelay : IAsyncDisposable
             return false;
         }
 
-        var offset = 4;
-        var addressLength = packet[3] switch
+        var addressType = packet[3];
+        if (addressType == Socks5AddressTypeIPv4)
         {
-            Socks5AddressTypeIPv4 => 4,
-            Socks5AddressTypeIPv6 => 16,
-            Socks5AddressTypeDomain when packet.Length >= 5 => packet[4],
-            _ => -1
-        };
+            if (packet.Length < 10)
+            {
+                return false;
+            }
 
-        if (addressLength < 0)
-        {
-            return false;
+            remoteAddress = new IPAddress(packet.AsSpan(4, 4));
+            remotePort = (ushort)((packet[8] << 8) | packet[9]);
+            payloadOffset = 10;
+            payloadLength = packet.Length - payloadOffset;
+            return payloadLength >= 0;
         }
 
-        if (packet[3] == Socks5AddressTypeDomain)
+        if (addressType == Socks5AddressTypeIPv6)
         {
-            offset++;
+            if (packet.Length < 22)
+            {
+                return false;
+            }
+
+            remoteAddress = new IPAddress(packet.AsSpan(4, 16));
+            remotePort = (ushort)((packet[20] << 8) | packet[21]);
+            payloadOffset = 22;
+            payloadLength = packet.Length - payloadOffset;
+            return payloadLength >= 0;
         }
 
-        if (packet.Length < offset + addressLength + 2)
-        {
-            return false;
-        }
-
-        payloadOffset = offset + addressLength + 2;
-        payloadLength = packet.Length - payloadOffset;
-        return payloadLength >= 0;
+        return false;
     }
 
     private static async Task<byte[]> ReadExactAsync(Stream stream, int length, CancellationToken cancellationToken)
@@ -680,4 +768,9 @@ internal sealed class TransparentUdpRelay : IAsyncDisposable
         {
         }
     }
+
+    private readonly record struct OutboundUdpDatagram(
+        IPAddress RemoteAddress,
+        ushort RemotePort,
+        byte[] Payload);
 }

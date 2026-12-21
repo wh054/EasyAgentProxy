@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -48,6 +49,7 @@ internal sealed record AppLaunchPlan(
 
 internal static class AppProxyLauncher
 {
+    private const string OpenSkydiveArgument = "--open-skydive";
     private const int ProcessCommandLineInformation = 60;
     private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
     private const int StatusBufferTooSmall = unchecked((int)0xC0000023);
@@ -66,6 +68,7 @@ internal static class AppProxyLauncher
         string? displayName = null;
         string? explicitProxyUri = null;
         string? explicitConfigPath = null;
+        string? requestedMode = null;
         var noPopup = false;
         var noWatch = false;
         var extraArguments = new List<string>();
@@ -99,6 +102,10 @@ internal static class AppProxyLauncher
             {
                 explicitConfigPath = ReadRequiredOptionValue(args, ref i, "--config");
             }
+            else if (arg.Equals("--mode", StringComparison.OrdinalIgnoreCase))
+            {
+                requestedMode = ReadRequiredOptionValue(args, ref i, "--mode");
+            }
             else if (arg.Equals("--no-popup", StringComparison.OrdinalIgnoreCase))
             {
                 noPopup = true;
@@ -125,7 +132,19 @@ internal static class AppProxyLauncher
             var (proxyUri, noProxy) = LauncherProfileStore.ResolveProxyConfig(
                 explicitProxyUri,
                 explicitConfigPath);
-            return await LaunchAsync(
+            var launchMode = ResolveChatGptLaunchMode(
+                resolvedTarget.AppId,
+                resolvedTarget.ExecutablePath,
+                requestedMode,
+                noPopup,
+                () => ChatGptLaunchModeDialog.Prompt(proxyUri, SkydiveSession.IsActive()));
+            if (launchMode == ChatGptLaunchMode.Cancel)
+            {
+                logger.Info("用户取消了 ChatGPT 启动模式选择。");
+                return 0;
+            }
+
+            Task<int> LaunchTargetAsync() => LaunchAsync(
                 resolvedTarget.ExecutablePath,
                 resolvedTarget.AppId,
                 resolvedTarget.DisplayName,
@@ -137,6 +156,26 @@ internal static class AppProxyLauncher
                 spawnWatcher: !noWatch,
                 explicitProxyUri: explicitProxyUri,
                 explicitConfigPath: explicitConfigPath);
+
+            if (launchMode == ChatGptLaunchMode.Skydive)
+            {
+                try
+                {
+                    return await SkydiveSession.RunAsync(
+                        proxyUri,
+                        logger,
+                        LaunchTargetAsync,
+                        showTray: true,
+                        keepAliveWithChatGpt: true);
+                }
+                catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+                {
+                    logger.Info("用户取消了 Skydive 模式所需的管理员权限确认，已中止本次启动。");
+                    return 0;
+                }
+            }
+
+            return await LaunchTargetAsync();
         }
         catch (Exception ex)
         {
@@ -149,6 +188,42 @@ internal static class AppProxyLauncher
 
             return 1;
         }
+    }
+
+    internal static ChatGptLaunchMode ResolveChatGptLaunchMode(
+        string? resolvedAppId,
+        string executablePath,
+        string? requestedMode,
+        bool noPopup,
+        Func<ChatGptLaunchMode> promptMode)
+    {
+        if (string.Equals(resolvedAppId, "skydive", StringComparison.OrdinalIgnoreCase))
+        {
+            return ChatGptLaunchMode.Skydive;
+        }
+
+        var hasSkydiveCompanion = string.Equals(resolvedAppId, "chatgpt", StringComparison.OrdinalIgnoreCase)
+            && TargetApplicationCatalog.GetSkydivePreset(executablePath) is not null;
+
+        if (!string.IsNullOrWhiteSpace(requestedMode))
+        {
+            return requestedMode.Trim().ToLowerInvariant() switch
+            {
+                "normal" => ChatGptLaunchMode.Normal,
+                "skydive" => hasSkydiveCompanion
+                    ? ChatGptLaunchMode.Skydive
+                    : throw new InvalidOperationException("当前安装的 ChatGPT 未包含 Skydive 组件，无法使用 --mode skydive。"),
+                "ask" => hasSkydiveCompanion && !noPopup ? promptMode() : ChatGptLaunchMode.Normal,
+                _ => throw new CommandLineException($"无效的 --mode 参数: {requestedMode}。可用值: ask, normal, skydive。")
+            };
+        }
+
+        if (!hasSkydiveCompanion || noPopup)
+        {
+            return ChatGptLaunchMode.Normal;
+        }
+
+        return promptMode();
     }
 
     internal static async Task<int> LaunchAsync(
@@ -292,11 +367,20 @@ internal static class AppProxyLauncher
                 launchedPid,
                 explicitProxyUri,
                 explicitConfigPath,
-                extraArguments,
+                GetAppArguments(appId, extraArguments),
                 logger);
         }
 
         return (0, launchedPid);
+    }
+
+    private static IReadOnlyList<string> GetAppArguments(string? appId, IReadOnlyList<string>? extraArguments)
+    {
+        var args = extraArguments ?? Array.Empty<string>();
+        return string.Equals(appId, "skydive", StringComparison.OrdinalIgnoreCase)
+            && !args.Contains(OpenSkydiveArgument, StringComparer.Ordinal)
+            ? [OpenSkydiveArgument, .. args]
+            : args;
     }
 
     internal static AppLaunchPlan BuildLaunchPlan(
@@ -342,7 +426,7 @@ internal static class AppProxyLauncher
             ? profile.HttpProxyUri
             : profile.ChromiumProxyUri;
         var arguments = ConfigLoader.BuildDefaultChromiumProxyArguments(chromiumProxyUri)
-            .Concat(extraArguments ?? Array.Empty<string>())
+            .Concat(GetAppArguments(appId, extraArguments))
             .ToArray();
 
         var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -387,7 +471,7 @@ internal static class AppProxyLauncher
             IsSteam: false,
             IsPackagedApp: kind is TargetAppKind.ChatGpt or TargetAppKind.Claude,
             WriteCodexDotEnv: kind == TargetAppKind.ChatGpt,
-            RunOptionalDbHubHook: kind == TargetAppKind.ChatGpt,
+            RunOptionalDbHubHook: kind == TargetAppKind.ChatGpt && !arguments.Contains(OpenSkydiveArgument),
             EnsureCoworkVmService: kind == TargetAppKind.Claude,
             RestartUnproxiedCindyInstance: kind == TargetAppKind.Cindy,
             RestartUnproxiedChatGptInstance: kind == TargetAppKind.ChatGpt,
@@ -408,6 +492,7 @@ internal static class AppProxyLauncher
                     return TargetAppKind.Steam;
                 case "chatgpt":
                 case "codex":
+                case "skydive":
                     return TargetAppKind.ChatGpt;
                 case "claude":
                     return TargetAppKind.Claude;
@@ -524,8 +609,12 @@ internal static class AppProxyLauncher
                     .Where(static element => element.Name.LocalName.Equals("Application", StringComparison.OrdinalIgnoreCase))
                     .ToList();
                 var exeName = Path.GetFileName(fullPath);
-                var chosen = applications.FirstOrDefault(app =>
-                    MatchesManifestExecutable(app.Attribute("Executable")?.Value, exeName))
+                // Skydive uses the same host with an extra parameter. Always
+                // prefer the plain host entry and its environment-aware alias.
+                var chosen = applications
+                    .Where(app => MatchesManifestExecutable(app.Attribute("Executable")?.Value, exeName))
+                    .OrderBy(app => app.Attributes().Any(a => a.Name.LocalName == "Parameters"))
+                    .FirstOrDefault()
                     ?? applications.FirstOrDefault();
 
                 if (chosen is not null)
@@ -1137,12 +1226,14 @@ internal static class AppProxyLauncher
             EasyProxy launch - 动态解析最新应用路径并注入代理启动
 
             用法:
-              EasyProxy launch --app <id> [--target <fallbackExe>] [--proxy URI] [--config app-proxy.json] [--no-popup] [-- <应用参数>...]
+              EasyProxy launch --app <id> [--mode ask|normal|skydive] [--target <fallbackExe>] [--proxy URI] [--config app-proxy.json] [--no-popup] [-- <应用参数>...]
               EasyProxy launch --target <exe> [--name <显示名>] [--proxy URI] [--config app-proxy.json] [--no-popup] [-- <应用参数>...]
 
             说明:
               每次启动时自动定位应用最新版 exe、刷新本地缓存图标、同步代理配置、
               自愈 Antigravity shim/IDE 补丁与 CloudCode relay，无需在应用更新后重新生成快捷方式。
+              当 --app chatgpt 且本机安装了 Skydive 组件时，默认弹出模式选择（1. 普通应用 / 2. Skydive 模式）；
+              也可用 --mode normal 或 --mode skydive 直接指定。
             """);
     }
 

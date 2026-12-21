@@ -47,23 +47,7 @@ internal readonly record struct TrackedConnectionKey(
 
 internal readonly record struct ClassificationEndpointKey(string Source, ulong EndpointId);
 
-internal readonly record struct UdpOriginalKey(
-    IPAddress LocalAddress,
-    ushort LocalPort,
-    IPAddress RemoteAddress,
-    ushort RemotePort)
-{
-    public static UdpOriginalKey From(OriginalConnection connection)
-    {
-        return new UdpOriginalKey(
-            connection.LocalAddress,
-            connection.LocalPort,
-            connection.RemoteAddress,
-            connection.RemotePort);
-    }
-}
-
-internal readonly record struct UdpRelayKey(ushort RelayPort, ushort LocalPort);
+internal readonly record struct UdpLocalEndpointKey(IPAddress LocalAddress, ushort LocalPort);
 
 internal sealed record OriginalConnection(
     byte Protocol,
@@ -79,19 +63,21 @@ internal sealed class TransparentConnectionTable
 {
     private static readonly TimeSpan TargetProcessCacheTtl = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ClosedUdpTrackingGrace = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ClosedTcpTeardownGrace = TimeSpan.FromSeconds(5);
 
     private readonly ConcurrentDictionary<PortProtocolKey, OriginalConnection> _connections = new();
-    private readonly ConcurrentDictionary<UdpOriginalKey, ushort> _udpRelayPorts = new();
-    private readonly ConcurrentDictionary<UdpRelayKey, OriginalConnection> _udpRelayConnections = new();
-    private readonly ConcurrentDictionary<ushort, byte> _udpRelayPortSet = new();
+    private readonly ConcurrentDictionary<PortProtocolKey, (OriginalConnection Connection, DateTimeOffset ExpiresAt)> _recentlyReleasedTcpConnections = new();
     private readonly Dictionary<TrackedConnectionKey, int> _trackedConnectionCounts = new();
     private readonly Dictionary<TrackedConnectionKey, DateTimeOffset> _recentlyClosedUdpConnections = new();
     private readonly Dictionary<ClassificationEndpointKey, TrackedConnectionKey> _endpointToTrackedConnection = new();
+    private readonly Dictionary<PortProtocolKey, int> _trackedIPv6PortCounts = new();
+    private readonly Dictionary<ClassificationEndpointKey, PortProtocolKey> _endpointToTrackedIPv6Port = new();
     private readonly object _sync = new();
     private readonly AppLogger _logger;
     private readonly bool _trackChildProcesses;
     private readonly HashSet<string> _excludedChildProcessNames;
     private readonly HashSet<string> _targetProcessNames;
+    private readonly string? _targetExecutablePathSuffix;
     private readonly Dictionary<uint, bool> _targetProcessCache = new();
     private readonly HashSet<uint> _loggedChildProcesses = new();
     private readonly HashSet<uint> _loggedExcludedChildProcesses = new();
@@ -104,7 +90,8 @@ internal sealed class TransparentConnectionTable
         AppLogger logger,
         bool trackChildProcesses,
         IEnumerable<string> excludedChildProcessNames,
-        IEnumerable<string> targetProcessNames)
+        IEnumerable<string> targetProcessNames,
+        string? targetExecutablePathSuffix = null)
     {
         _logger = logger;
         _trackChildProcesses = trackChildProcesses;
@@ -117,6 +104,9 @@ internal sealed class TransparentConnectionTable
             .Select(static name => Path.GetFileName(name.Trim()))
             .Where(static name => !string.IsNullOrWhiteSpace(name))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        _targetExecutablePathSuffix = string.IsNullOrWhiteSpace(targetExecutablePathSuffix)
+            ? null
+            : targetExecutablePathSuffix.Trim().Replace('/', '\\');
     }
 
     public void SetTargetProcess(int processId, string executablePath)
@@ -156,6 +146,14 @@ internal sealed class TransparentConnectionTable
         }
     }
 
+    public bool IsTrackedIPv6(byte protocol, ushort localPort)
+    {
+        lock (_sync)
+        {
+            return _trackedIPv6PortCounts.ContainsKey(new PortProtocolKey(protocol, localPort));
+        }
+    }
+
     public bool WaitForConnection(byte protocol, ushort localPort, int timeoutMs)
     {
         if (TryGetConnection(protocol, localPort, out _))
@@ -189,6 +187,7 @@ internal sealed class TransparentConnectionTable
     public OriginalConnection RegisterConnection(OriginalConnection connection)
     {
         var key = new PortProtocolKey(connection.Protocol, connection.LocalPort);
+        _recentlyReleasedTcpConnections.TryRemove(key, out _);
         var created = false;
         var value = _connections.GetOrAdd(
             key,
@@ -215,54 +214,78 @@ internal sealed class TransparentConnectionTable
 
     public bool TryGetConnection(byte protocol, ushort localPort, out OriginalConnection connection)
     {
-        return _connections.TryGetValue(new PortProtocolKey(protocol, localPort), out connection!);
+        var key = new PortProtocolKey(protocol, localPort);
+        if (_connections.TryGetValue(key, out connection!))
+        {
+            return true;
+        }
+
+        if (protocol == IpProtocols.Tcp
+            && _recentlyReleasedTcpConnections.TryGetValue(key, out var released))
+        {
+            if (released.ExpiresAt > DateTimeOffset.UtcNow)
+            {
+                connection = released.Connection;
+                return true;
+            }
+
+            _recentlyReleasedTcpConnections.TryRemove(key, out _);
+        }
+
+        connection = null!;
+        return false;
     }
 
     public void ReleaseConnection(OriginalConnection connection)
     {
-        _connections.TryRemove(new PortProtocolKey(connection.Protocol, connection.LocalPort), out _);
+        var key = new PortProtocolKey(connection.Protocol, connection.LocalPort);
+        if (connection.Protocol == IpProtocols.Tcp)
+        {
+            PruneExpiredTcpTeardownConnections();
+            _recentlyReleasedTcpConnections[key] = (connection, DateTimeOffset.UtcNow.Add(ClosedTcpTeardownGrace));
+        }
+
+        _connections.TryRemove(key, out _);
         RemoveTrackedConnection(TrackedConnectionKey.From(connection));
         RemoveTrackedConnection(TrackedConnectionKey.Wildcard(connection.Protocol, connection.LocalPort));
     }
 
-    public void RegisterUdpRelay(OriginalConnection connection, ushort relayPort)
+    private void PruneExpiredTcpTeardownConnections()
     {
-        var originalKey = UdpOriginalKey.From(connection);
-        var relayKey = new UdpRelayKey(relayPort, connection.LocalPort);
-        _udpRelayPorts[originalKey] = relayPort;
-        _udpRelayConnections[relayKey] = connection;
-        _udpRelayPortSet[relayPort] = 0;
+        if (_recentlyReleasedTcpConnections.Count < 32)
+        {
+            return;
+        }
 
-        _logger.Info(
-            $"透明 UDP 映射: {connection.LocalAddress}:{connection.LocalPort} -> " +
-            $"{connection.RemoteAddress}:{connection.RemotePort}, relayPort={relayPort}");
-    }
-
-    public bool TryGetUdpRelayPort(OriginalConnection connection, out ushort relayPort)
-    {
-        return _udpRelayPorts.TryGetValue(UdpOriginalKey.From(connection), out relayPort);
-    }
-
-    public bool TryGetUdpRelayConnection(ushort relayPort, ushort localPort, out OriginalConnection connection)
-    {
-        return _udpRelayConnections.TryGetValue(new UdpRelayKey(relayPort, localPort), out connection!);
-    }
-
-    public bool IsUdpRelayPort(ushort port)
-    {
-        return _udpRelayPortSet.ContainsKey(port);
-    }
-
-    public void ReleaseUdpRelay(OriginalConnection connection, ushort relayPort)
-    {
-        _udpRelayPorts.TryRemove(UdpOriginalKey.From(connection), out _);
-        _udpRelayConnections.TryRemove(new UdpRelayKey(relayPort, connection.LocalPort), out _);
-        _udpRelayPortSet.TryRemove(relayPort, out _);
+        var now = DateTimeOffset.UtcNow;
+        foreach (var pair in _recentlyReleasedTcpConnections)
+        {
+            if (pair.Value.ExpiresAt <= now)
+            {
+                _recentlyReleasedTcpConnections.TryRemove(pair.Key, out _);
+            }
+        }
     }
 
     public void HandleFlowEvent(WinDivertAddress address)
     {
         var flow = address.Data.Flow;
+        if (address.IPv6)
+        {
+            HandleIPv6ClassificationEvent(
+                address.Event,
+                flow.EndpointId,
+                flow.ProcessId,
+                flow.Protocol,
+                flow.LocalPort,
+                flow.RemoteAddr0,
+                flow.RemoteAddr1,
+                flow.RemoteAddr2,
+                flow.RemoteAddr3,
+                "flow");
+            return;
+        }
+
         HandleClassificationEvent(
             address.Event,
             flow.EndpointId,
@@ -277,6 +300,22 @@ internal sealed class TransparentConnectionTable
     public void HandleSocketEvent(WinDivertAddress address)
     {
         var socket = address.Data.Socket;
+        if (address.IPv6)
+        {
+            HandleIPv6ClassificationEvent(
+                address.Event,
+                socket.EndpointId,
+                socket.ProcessId,
+                socket.Protocol,
+                socket.LocalPort,
+                socket.RemoteAddr0,
+                socket.RemoteAddr1,
+                socket.RemoteAddr2,
+                socket.RemoteAddr3,
+                "socket");
+            return;
+        }
+
         HandleClassificationEvent(
             address.Event,
             socket.EndpointId,
@@ -286,6 +325,81 @@ internal sealed class TransparentConnectionTable
             GetIPv4Address(socket.RemoteAddr0, socket.RemoteAddr1, socket.RemoteAddr2, socket.RemoteAddr3),
             socket.RemotePort,
             "socket");
+    }
+
+    private void HandleIPv6ClassificationEvent(
+        WinDivertEvent eventType,
+        ulong endpointId,
+        uint processId,
+        byte protocol,
+        ushort localPort,
+        uint remoteAddr0,
+        uint remoteAddr1,
+        uint remoteAddr2,
+        uint remoteAddr3,
+        string source)
+    {
+        if (protocol is not (IpProtocols.Tcp or IpProtocols.Udp) || localPort == 0)
+        {
+            return;
+        }
+
+        var endpointKey = new ClassificationEndpointKey(source, endpointId);
+        if (eventType is WinDivertEvent.FlowDeleted or WinDivertEvent.SocketClose)
+        {
+            lock (_sync)
+            {
+                if (_endpointToTrackedIPv6Port.Remove(endpointKey, out var trackedKey)
+                    && _trackedIPv6PortCounts.TryGetValue(trackedKey, out var count))
+                {
+                    if (count <= 1)
+                    {
+                        _trackedIPv6PortCounts.Remove(trackedKey);
+                    }
+                    else
+                    {
+                        _trackedIPv6PortCounts[trackedKey] = count - 1;
+                    }
+                }
+            }
+
+            return;
+        }
+
+        if (!IsTrackableOpenEvent(protocol, eventType))
+        {
+            return;
+        }
+
+        if (IsLoopbackIPv6Address(remoteAddr0, remoteAddr1, remoteAddr2, remoteAddr3))
+        {
+            return;
+        }
+
+        if (!IsTargetProcess(processId))
+        {
+            return;
+        }
+
+        var key = new PortProtocolKey(protocol, localPort);
+        lock (_sync)
+        {
+            if (!_endpointToTrackedIPv6Port.ContainsKey(endpointKey))
+            {
+                _endpointToTrackedIPv6Port[endpointKey] = key;
+                _trackedIPv6PortCounts.TryGetValue(key, out var count);
+                _trackedIPv6PortCounts[key] = count + 1;
+            }
+        }
+    }
+
+    internal static bool IsLoopbackIPv6Address(uint part0, uint part1, uint part2, uint part3)
+    {
+        // WinDivert stores IPv6 addresses in host-byte-order 32-bit words (little-endian ::1 -> part0=1, others=0)
+        // or big-endian words (part0..2=0, part3=1 or 0x01000000).
+        var isLittleEndianLoopback = part0 == 1 && part1 == 0 && part2 == 0 && part3 == 0;
+        var isBigEndianLoopback = part0 == 0 && part1 == 0 && part2 == 0 && (part3 == 1 || part3 == 0x01000000u);
+        return isLittleEndianLoopback || isBigEndianLoopback;
     }
 
     private void HandleClassificationEvent(
@@ -491,24 +605,14 @@ internal sealed class TransparentConnectionTable
 
     public bool IsTargetProcess(uint processId)
     {
+        if (processId == 0 || processId == (uint)Environment.ProcessId)
+        {
+            return false;
+        }
+
         if (_targetProcessId is { } targetProcessId && processId == (uint)targetProcessId)
         {
             return true;
-        }
-
-        if (IsConfiguredTargetProcessName(processId, out var processName))
-        {
-            if (MarkNamedTargetProcessLogged(processId))
-            {
-                _logger.Info($"透明拦截目标进程名: pid={processId}, name={ToExecutableProcessName(processName)}");
-            }
-
-            return true;
-        }
-
-        if (!_trackChildProcesses)
-        {
-            return false;
         }
 
         lock (_sync)
@@ -524,6 +628,31 @@ internal sealed class TransparentConnectionTable
             {
                 return cached;
             }
+        }
+
+        if (IsConfiguredTargetProcessName(processId, out var processName))
+        {
+            lock (_sync)
+            {
+                _targetProcessCache[processId] = true;
+            }
+
+            if (MarkNamedTargetProcessLogged(processId))
+            {
+                _logger.Info($"透明拦截目标进程名: pid={processId}, name={ToExecutableProcessName(processName)}");
+            }
+
+            return true;
+        }
+
+        if (!_trackChildProcesses)
+        {
+            lock (_sync)
+            {
+                _targetProcessCache[processId] = false;
+            }
+
+            return false;
         }
 
         var isChild = false;
@@ -591,7 +720,25 @@ internal sealed class TransparentConnectionTable
         }
 
         processName = candidate;
-        return ProcessNameMatches(_targetProcessNames, candidate);
+        if (!ProcessNameMatches(_targetProcessNames, candidate))
+        {
+            return false;
+        }
+
+        if (_targetExecutablePathSuffix is not null)
+        {
+            var imagePath = ProcessTreeSnapshot.TryGetProcessImagePath(processId);
+            if (!string.IsNullOrWhiteSpace(imagePath))
+            {
+                var normalized = imagePath.Replace('/', '\\');
+                if (!normalized.EndsWith(_targetExecutablePathSuffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private bool IsExcludedChildProcess(uint processId)
@@ -658,6 +805,7 @@ internal sealed class TransparentConnectionTable
 internal static class ProcessTreeSnapshot
 {
     private const uint Th32CsSnapProcess = 0x00000002;
+    private const uint ProcessQueryLimitedInformation = 0x1000;
     private static readonly IntPtr InvalidHandleValue = new(-1);
 
     public static bool IsDescendantOf(uint processId, uint ancestorProcessId)
@@ -756,6 +904,33 @@ internal static class ProcessTreeSnapshot
         }
     }
 
+    public static string? TryGetProcessImagePath(uint processId)
+    {
+        if (processId > int.MaxValue || !OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        var handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            var buffer = new char[1024];
+            var size = (uint)buffer.Length;
+            return QueryFullProcessImageNameW(handle, 0, buffer, ref size) && size > 0
+                ? new string(buffer, 0, (int)size)
+                : null;
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+
     private static bool ProcessNameMatches(IReadOnlySet<string> processNames, string processName)
     {
         var nameWithExtension = processName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
@@ -799,6 +974,20 @@ internal static class ProcessTreeSnapshot
             CloseHandle(snapshot);
         }
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(
+        uint desiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
+        uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(
+        IntPtr process,
+        uint flags,
+        [Out] char[] exeName,
+        ref uint size);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);

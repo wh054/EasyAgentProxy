@@ -394,6 +394,16 @@ public static class DarkTheme
 
     private static AeroButtonTone GetButtonTone(string text)
     {
+        if (text.StartsWith("2. Skydive 模式", StringComparison.Ordinal))
+        {
+            return AeroButtonTone.PositiveEmerald;
+        }
+
+        if (text.StartsWith("1. 普通应用", StringComparison.Ordinal))
+        {
+            return AeroButtonTone.PrimarySky;
+        }
+
         return text switch
         {
             "启动代理" or "启动" or "保存" => AeroButtonTone.PositiveEmerald,
