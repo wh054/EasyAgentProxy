@@ -21,6 +21,8 @@ public sealed class SteamProxyServer : IAsyncDisposable
     private readonly SteamCertificateAuthority _authority;
     private readonly Action<string> _log;
     private readonly SteamDnsResolver _dns;
+    private readonly WebProxy? _upstream;
+    internal Func<string, CancellationToken, Task<IPAddress[]>> ResolveUpstream { get; init; }
     private readonly Dictionary<string, (SteamProxyRule Rule, HttpMessageInvoker Client)> _routes;
     private WebApplication? _app;
 
@@ -31,7 +33,20 @@ public sealed class SteamProxyServer : IAsyncDisposable
         _settings = settings;
         _authority = authority;
         _log = log ?? (_ => { });
-        _dns = new SteamDnsResolver(settings);
+        if (!string.IsNullOrWhiteSpace(settings.UpstreamProxyUri))
+        {
+            var endpoint = ProxyEndpoint.Parse(settings.UpstreamProxyUri);
+            var uri = new Uri(endpoint.ToUriString(endpoint.IsSocks ? "socks5" : null));
+            var proxy = new WebProxy(new UriBuilder(uri) { UserName = "", Password = "" }.Uri) { BypassProxyOnLocal = false };
+            if (!string.IsNullOrEmpty(uri.UserInfo))
+            {
+                var parts = uri.UserInfo.Split(':', 2);
+                proxy.Credentials = new NetworkCredential(Uri.UnescapeDataString(parts[0]), parts.Length == 2 ? Uri.UnescapeDataString(parts[1]) : "");
+            }
+            _upstream = proxy;
+        }
+        _dns = new SteamDnsResolver(settings, _upstream);
+        ResolveUpstream = _dns.ResolveAsync;
         _routes = new(StringComparer.OrdinalIgnoreCase);
         foreach (var rule in settings.Rules)
             _routes.Add(SteamDomainCatalog.Normalize(rule.Domain), (rule, clientFactory?.Invoke(rule) ?? CreateClient(rule)));
@@ -106,7 +121,25 @@ public sealed class SteamProxyServer : IAsyncDisposable
         // Direct connections already return a TLS stream from ConnectCallback. Using http here
         // avoids a second TLS handshake; the transport to the origin is always authenticated TLS.
         var scheme = string.IsNullOrWhiteSpace(_settings.UpstreamProxyUri) ? "http" : "https";
-        var destination = $"{scheme}://{route.Rule.ForwardHost ?? host}:{route.Rule.Port}/";
+        var origin = route.Rule.ForwardHost ?? host;
+        if (_upstream?.Address?.IsLoopback == true)
+        {
+            // Local proxies may apply our hosts mappings to CONNECT. Keep the original
+            // Host header for TLS SNI and certificate verification in SocketsHttpHandler.
+            try
+            {
+                var addresses = await ResolveUpstream(origin, context.RequestAborted);
+                origin = addresses.FirstOrDefault(SteamDnsResolver.IsPublicAddress)?.ToString()
+                    ?? throw new IOException("没有可用的公网地址。");
+            }
+            catch (IOException ex)
+            {
+                _log($"Steam {origin} 上游解析失败: {ex.Message}");
+                context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                return;
+            }
+        }
+        var destination = $"{scheme}://{origin}:{route.Rule.Port}/";
         var forwarder = context.RequestServices.GetRequiredService<IHttpForwarder>();
         var error = await forwarder.SendAsync(context, destination, route.Client, new ForwarderRequestConfig
         {
@@ -136,18 +169,10 @@ public sealed class SteamProxyServer : IAsyncDisposable
             RequestHeaderEncodingSelector = (_, _) => System.Text.Encoding.UTF8,
             ResponseHeaderEncodingSelector = (_, _) => System.Text.Encoding.UTF8
         };
-        if (!string.IsNullOrWhiteSpace(_settings.UpstreamProxyUri))
+        if (_upstream is not null)
         {
-            var endpoint = ProxyEndpoint.Parse(_settings.UpstreamProxyUri);
-            var uri = new Uri(endpoint.ToUriString(endpoint.IsSocks ? "socks5" : null));
-            var proxy = new WebProxy(new UriBuilder(uri) { UserName = "", Password = "" }.Uri) { BypassProxyOnLocal = false };
-            if (!string.IsNullOrEmpty(uri.UserInfo))
-            {
-                var parts = uri.UserInfo.Split(':', 2);
-                proxy.Credentials = new NetworkCredential(Uri.UnescapeDataString(parts[0]), parts.Length == 2 ? Uri.UnescapeDataString(parts[1]) : "");
-            }
             handler.UseProxy = true;
-            handler.Proxy = proxy;
+            handler.Proxy = _upstream;
         }
         else
         {
@@ -218,12 +243,12 @@ public sealed class SteamProxyServer : IAsyncDisposable
         public override async ValueTask TransformRequestAsync(HttpContext context, HttpRequestMessage request, string destinationPrefix, CancellationToken cancellationToken)
         {
             await base.TransformRequestAsync(context, request, destinationPrefix, cancellationToken);
-            request.Headers.Host = host;
             foreach (var header in ConnectionHeaders(context.Request.Headers.Connection))
             {
                 request.Headers.Remove(header);
                 request.Content?.Headers.Remove(header);
             }
+            request.Headers.Host = host;
             request.Headers.Remove("Proxy-Authorization");
             request.Headers.Remove("Forwarded");
             foreach (var header in request.Headers.Where(h => h.Key.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase)).Select(h => h.Key).ToArray())

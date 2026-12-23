@@ -8,14 +8,19 @@ namespace AppProxyHelper;
 /// <summary>Origin resolution never uses the OS resolver, which contains our hosts mappings.</summary>
 public sealed class SteamDnsResolver : IDisposable
 {
-    private readonly HttpClient _client = new(new SocketsHttpHandler
-    {
-        UseProxy = false, AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(4)
-    }) { Timeout = TimeSpan.FromSeconds(5), MaxResponseContentBufferSize = 65536 };
+    private readonly HttpClient _client;
     private readonly string[] _endpoints;
     private readonly ConcurrentDictionary<string, (DateTimeOffset Expires, IPAddress[] Addresses)> _cache = new(StringComparer.OrdinalIgnoreCase);
 
-    public SteamDnsResolver(SteamProxySettings settings) => _endpoints = settings.DohEndpoints.ToArray();
+    public SteamDnsResolver(SteamProxySettings settings, IWebProxy? upstream = null)
+    {
+        _endpoints = settings.DohEndpoints.ToArray();
+        _client = new HttpClient(new SocketsHttpHandler
+        {
+            UseProxy = upstream is not null, Proxy = upstream, AllowAutoRedirect = false,
+            ConnectTimeout = TimeSpan.FromSeconds(4)
+        }) { Timeout = TimeSpan.FromSeconds(5), MaxResponseContentBufferSize = 65536 };
+    }
 
     public async Task<IPAddress[]> ResolveAsync(string host, CancellationToken cancellationToken = default)
     {

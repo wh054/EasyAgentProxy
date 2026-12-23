@@ -96,7 +96,7 @@ public sealed class SteamProxySettings
             if (rule.Addresses is null || rule.Addresses.Any(a => !IPAddress.TryParse(a, out var ip) || !SteamDnsResolver.IsPublicAddress(ip)))
                 throw new InvalidOperationException("Steam 回源 IP 必须为公网地址。");
             if (!string.IsNullOrWhiteSpace(UpstreamProxyUri) && (rule.Addresses.Length > 0 || !string.IsNullOrWhiteSpace(rule.TlsServerName)))
-                throw new InvalidOperationException("自定义回源 IP/SNI 仅适用于 Steam 直连模式；上游代理模式由代理解析并保留原始 SNI。");
+                throw new InvalidOperationException("自定义回源 IP/SNI 仅适用于 Steam 直连模式；本机代理使用独立 DoH 解析，远程代理自行解析，均保留原始 SNI。");
         }
         if (DohEndpoints is null || DohEndpoints.Length == 0 || DohEndpoints.Any(e => !Uri.TryCreate(e, UriKind.Absolute, out var uri) || uri.Scheme != "https" || !string.IsNullOrEmpty(uri.UserInfo) || SteamDomainCatalog.IsSupported(uri.Host)))
             throw new InvalidOperationException("DoH 需要独立 HTTPS 解析端点。");

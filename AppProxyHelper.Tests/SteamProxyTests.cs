@@ -30,8 +30,8 @@ internal static class SteamProxyTests
         ("Steam HTTP listener redirects only supported hosts", () => HttpListenerRedirectsOnlySupportedHostsAsync().GetAwaiter().GetResult()),
         ("Steam TLS reverse proxy forwards bodies and preserves upstream responses", () => TlsReverseProxyForwardsAsync().GetAwaiter().GetResult()),
         ("Steam TLS reverse proxy relays a WebSocket upgrade and text frame", () => TlsReverseProxyRelaysWebSocketAsync().GetAwaiter().GetResult()),
-        ("Steam HTTP CONNECT upstream receives the Steam host and rejects an untrusted origin", () => UpstreamProxyRejectsUntrustedOriginAsync(socks: false).GetAwaiter().GetResult()),
-        ("Steam SOCKS5 upstream receives the Steam host and rejects an untrusted origin", () => UpstreamProxyRejectsUntrustedOriginAsync(socks: true).GetAwaiter().GetResult()),
+        ("Steam HTTP CONNECT upstream receives a public IP and rejects an untrusted origin", () => UpstreamProxyRejectsUntrustedOriginAsync(socks: false).GetAwaiter().GetResult()),
+        ("Steam SOCKS5 upstream receives a public IP and rejects an untrusted origin", () => UpstreamProxyRejectsUntrustedOriginAsync(socks: true).GetAwaiter().GetResult()),
         ("Steam TLS listener rejects an unknown SNI", () => TlsListenerRejectsUnknownSniAsync().GetAwaiter().GetResult())
     ];
 
@@ -502,14 +502,21 @@ internal static class SteamProxyTests
             var proxyPort = ((IPEndPoint)proxy.LocalEndpoint).Port;
             settings.UpstreamProxyUri = $"{(socks ? "socks5" : "http")}://127.0.0.1:{proxyPort}";
             var proxyTask = ServeUntrustedProxyOriginOnceAsync(proxy, socks, originCertificate, timeout.Token);
-            await using var server = new SteamProxyServer(settings, authority);
+            await using var server = new SteamProxyServer(settings, authority)
+            {
+                ResolveUpstream = (name, _) =>
+                {
+                    Equal("steamcommunity.com", name, "resolve the Steam origin independently");
+                    return Task.FromResult(new[] { IPAddress.Loopback, IPAddress.Parse("23.56.26.91") });
+                }
+            };
             await server.StartAsync(timeout.Token);
             using var client = CreateTlsClient(settings.HttpsPort, root);
 
             using var response = await client.GetAsync($"https://steamcommunity.com:{settings.HttpsPort}/private-profile", timeout.Token);
             var received = await proxyTask;
 
-            Equal("steamcommunity.com:443", received.Target, "upstream receives the original Steam DNS name and port");
+            Equal("23.56.26.91:443", received.Target, "local proxy receives only the public origin IP");
             Equal(false, received.AcceptedApplicationData, "untrusted origin receives no decrypted Steam request");
             Equal(HttpStatusCode.BadGateway, response.StatusCode, "production transport rejects the untrusted origin certificate");
         }
@@ -535,12 +542,13 @@ internal static class SteamProxyTests
             await stream.ReadExactlyAsync(connect, cancellationToken);
             Equal((byte)5, connect[0], "SOCKS CONNECT version");
             Equal((byte)1, connect[1], "SOCKS CONNECT command");
-            Equal((byte)3, connect[3], "SOCKS receives a DNS name rather than OS-resolved loopback");
-            var address = new byte[connect[4]];
-            await stream.ReadExactlyAsync(address, cancellationToken);
+            Equal((byte)1, connect[3], "SOCKS receives IPv4");
+            var address = new byte[4];
+            address[0] = connect[4];
+            await stream.ReadExactlyAsync(address.AsMemory(1), cancellationToken);
             var port = new byte[2];
             await stream.ReadExactlyAsync(port, cancellationToken);
-            target = Encoding.ASCII.GetString(address) + ":" + ((port[0] << 8) | port[1]);
+            target = new IPAddress(address) + ":" + ((port[0] << 8) | port[1]);
             await stream.WriteAsync(new byte[] { 5, 0, 0, 1, 127, 0, 0, 1, 0, 0 }, cancellationToken);
         }
         else
@@ -553,11 +561,16 @@ internal static class SteamProxyTests
         }
 
         using var tls = new SslStream(stream, leaveInnerStreamOpen: true);
+        string? sni = null;
         try
         {
             await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
             {
-                ServerCertificate = certificate,
+                ServerCertificateSelectionCallback = (_, name) =>
+                {
+                    sni = name;
+                    return certificate;
+                },
                 ClientCertificateRequired = false,
                 ApplicationProtocols = [SslApplicationProtocol.Http11]
             }, cancellationToken);
@@ -571,6 +584,7 @@ internal static class SteamProxyTests
         }
         catch (AuthenticationException) { }
         catch (IOException) { }
+        Equal("steamcommunity.com", sni, "IP tunnel retains Steam TLS SNI");
         return (target, false);
     }
 
